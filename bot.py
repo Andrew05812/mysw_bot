@@ -1088,12 +1088,31 @@ def tgv_queue_kb():
     ]
 
 
-def tgv_queue_set_paused(paused: bool):
+def tgv_queue_set_paused(paused: bool) -> bool:
+    """Постапка/возобновление очереди tg-video (B5, 3.5.2).
+
+    Бот не может вызывать HTTP API tg-video: его auth принимает только
+    Telegram WebApp initData владельца. Общий доступ к БД на хосте —
+    единственный доступный канал, поэтому пишем то же, что делает
+    Queue.set_paused (та же SQL), плюс строку аудита, как API-эндпоинт,
+    атомарно в одной транзакции; результат проверяется повторным чтением.
+    """
     v = "1" if paused else "0"
-    py = ("import sqlite3;c=sqlite3.connect('/home/adelf/projects/tg-video/data/data.db');"
-          "c.execute(\"INSERT INTO settings(key,value) VALUES('queue_paused',?) "
-          "ON CONFLICT(key) DO UPDATE SET value=excluded.value\", ('%s',));c.commit()" % v)
-    host_run(f"python3 -c {shlex.quote(py)}", timeout=15)
+    action = "queue.pause" if paused else "queue.resume"
+    py = (
+        "import sqlite3,json,time\n"
+        "c=sqlite3.connect(%r,timeout=15)\n"
+        "c.execute(\"INSERT INTO settings(key,value) VALUES('queue_paused',?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value\",('%s',))\n"
+        "c.execute('INSERT INTO admin_audit(ts,action,target,user_id,detail) "
+        "VALUES(?,?,?,?,?)',(time.time(),%r,None,None,'mysw_bot'))\n"
+        "c.commit()\n"
+        "row=c.execute(\"SELECT value FROM settings WHERE key='queue_paused'\").fetchone()\n"
+        "print(json.dumps({'value':row[0] if row else None}))"
+        % (TGV_DB, v, action)
+    )
+    data = host_run_json(f"python3 -c {shlex.quote(py)}", timeout=20)
+    return bool(data) and str(data.get("value")) == v
 
 
 TGV_EVENT_LABELS = {
@@ -3262,12 +3281,14 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif d == "tgv_queue":
                 await edit(await asyncio.to_thread(tgv_queue_text), tgv_queue_kb())
             elif d == "tgv_queue_pause":
-                await asyncio.to_thread(tgv_queue_set_paused, True)
-                await q.answer("⏸ Очередь поставлена на паузу", show_alert=True)
+                ok = await asyncio.to_thread(tgv_queue_set_paused, True)
+                await q.answer("⏸ Очередь поставлена на паузу" if ok
+                               else "❌ Не удалось поставить паузу", show_alert=True)
                 await edit(await asyncio.to_thread(tgv_queue_text), tgv_queue_kb())
             elif d == "tgv_queue_resume":
-                await asyncio.to_thread(tgv_queue_set_paused, False)
-                await q.answer("▶️ Очередь продолжена", show_alert=True)
+                ok = await asyncio.to_thread(tgv_queue_set_paused, False)
+                await q.answer("▶️ Очередь продолжена" if ok
+                               else "❌ Не удалось продолжить очередь", show_alert=True)
                 await edit(await asyncio.to_thread(tgv_queue_text), tgv_queue_kb())
             elif d == "tgv_hist_all":
                 await edit(await asyncio.to_thread(tgv_history_text, "all"), tgv_history_kb())
