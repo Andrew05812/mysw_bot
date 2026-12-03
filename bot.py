@@ -205,7 +205,10 @@ def save_json_file(path: str, data) -> None:
     os.replace(tmp, path)
 
 def make_task_id() -> str:
-    return hashlib.sha1(f"{time.time()}-{os.getpid()}".encode("utf-8")).hexdigest()[:10]
+    # urandom: time.time() имеет грубое разрешение (Windows ~15ms);
+    # два вызова в одном тике давали одинаковый id (коллизия задач).
+    raw = f"{time.time()}-{os.getpid()}-{os.urandom(8).hex()}".encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:10]
 
 def now_ts() -> int:
     return int(time.time())

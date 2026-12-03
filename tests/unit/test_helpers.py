@@ -68,9 +68,10 @@ def test_human_dt():
 
 
 def test_make_task_id_unique():
-    a = bot.make_task_id()
-    b = bot.make_task_id()
-    assert len(a) == 10 and a != b
+    # Плотная серия: регрессия на коллизию в одном часовом тике (Windows).
+    ids = [bot.make_task_id() for _ in range(100)]
+    assert all(len(i) == 10 for i in ids)
+    assert len(set(ids)) == len(ids)
 
 
 def test_load_json_file_missing_returns_default(tmp_data_dir):
