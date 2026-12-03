@@ -160,6 +160,17 @@ def test_callback_denies_non_admin(monkeypatch):
     assert q.edits == []
 
 
+def test_tgv_source_pause_callbacks_deny_non_admin(monkeypatch):
+    """B-8: the new per-source pause/resume callbacks respect the admin guard."""
+    _iso(monkeypatch)
+    for data in ("tgv_srp_-1001234567890", "tgv_srr_-1001234567890"):
+        upd = StubUpdate(2, callback_data=data)
+        run(bot.callback(upd, StubContext()))
+        q = upd.callback_query
+        assert q.answers and q.answers[0][1] is True
+        assert q.edits == []
+
+
 def test_handle_text_correct_password_creates_session(monkeypatch):
     _iso(monkeypatch)
     ctx = StubContext()

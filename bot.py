@@ -1118,6 +1118,46 @@ def tgv_queue_set_paused(paused: bool) -> bool:
     return bool(data) and str(data.get("value")) == v
 
 
+def tgv_source_set_paused(source_id: int, paused: bool) -> bool:
+    """Пауза/возобновление конкретного источника tg-video (B-8, 3.5.3).
+
+    Тот же паттерн, что и B5 (tgv_queue_set_paused): бот не может вызывать
+    HTTP API tg-video (auth принимает только WebApp initData владельца),
+    поэтому пишем то же, что PauseStore.pause/unpause (та же SQL в
+    source_pause), плюс строку admin_audit в той же транзакции; результат
+    проверяется повторным чтением (честный False при любой ошибке).
+    """
+    if isinstance(source_id, bool):
+        return False
+    try:
+        sid = int(source_id)
+    except (TypeError, ValueError):
+        return False
+    if paused:
+        op = (
+            "c.execute('INSERT INTO source_pause(source_id,paused_at,resume_at,reason) "
+            "VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET "
+            "resume_at=excluded.resume_at,reason=excluded.reason',"
+            "(%d,time.time(),None,'mysw_bot'));" % sid
+        )
+    else:
+        op = "c.execute('DELETE FROM source_pause WHERE source_id=?',(%d,));" % sid
+    py = (
+        "import sqlite3,json,time;"
+        "c=sqlite3.connect(%r,timeout=15);"
+        "%s"
+        "c.execute('INSERT INTO admin_audit(ts,action,target,user_id,detail) "
+        "VALUES(?,?,?,?,?)',(time.time(),%r,str(%d),None,'mysw_bot'));"
+        "c.commit();"
+        "row=c.execute('SELECT source_id FROM source_pause WHERE source_id=?',"
+        "(%d,)).fetchone();"
+        "print(json.dumps({'paused':row is not None}))"
+        % (TGV_DB, op, "source.pause" if paused else "source.resume", sid, sid)
+    )
+    data = host_run_json(f"python3 -c {shlex.quote(py)}", timeout=25)
+    return bool(data) and data.get("paused") is paused
+
+
 TGV_EVENT_LABELS = {
     "video.enqueued": ("📥", "в очередь"),
     "video.processed": ("🎞", "обработано"),
@@ -1293,23 +1333,85 @@ def tgv_status_text() -> str:
     )
 
 
-def tgv_sources_text() -> str:
-    out = host_run(
-        "python3 -c \"import sqlite3;c=sqlite3.connect('/home/adelf/projects/tg-video/data/data.db');"
-        "print(c.execute('SELECT COUNT(*) FROM sources').fetchone()[0]);"
-        "print(c.execute('SELECT COUNT(*) FROM sent').fetchone()[0])\"",
-        timeout=20,
+def tgv_sources_data():
+    """Источники tg-video: счётчики + top-8 по активности (B-8, 3.5.3).
+
+    Read-only чтение БД на хосте одним запросом: имена источников — из
+    events.source_title (самое свежее), активность — события за 7 дней,
+    паузы — из source_pause (истёкшие считаются снятыми, как и в
+    приложении). Возвращает (text, top); клавиатура — tgv_sources_kb.
+    """
+    py = (
+        "import sqlite3,json,time;"
+        "c=sqlite3.connect(%r,timeout=15);c.row_factory=sqlite3.Row;"
+        "now=time.time();week=now-7*86400;"
+        "active=c.execute('SELECT COUNT(*) FROM sources').fetchone()[0];"
+        "arch=c.execute('SELECT COUNT(*) FROM archived').fetchone()[0];"
+        "sent=c.execute('SELECT COUNT(*) FROM sent').fetchone()[0];"
+        "sql=('SELECT e.source_id AS id,'"
+        "'(SELECT source_title FROM events e2 WHERE e2.source_id=e.source_id '"
+        "'AND e2.source_title IS NOT NULL ORDER BY e2.ts DESC LIMIT 1) AS title,'"
+        "'SUM(CASE WHEN e.etype IN (?,?) THEN 1 ELSE 0 END) AS done,'"
+        "'COUNT(*) AS evts,'"
+        "'(SELECT COUNT(*) FROM queue q WHERE q.source_id=e.source_id AND '"
+        "'q.status IN (?,?,?)) AS inq,'"
+        "'(SELECT sp.paused_at FROM source_pause sp WHERE sp.source_id=e.source_id) AS pa,'"
+        "'(SELECT sp.resume_at FROM source_pause sp WHERE sp.source_id=e.source_id) AS resume_at '"
+        "'FROM events e WHERE e.source_id IS NOT NULL AND e.ts>=? '"
+        "'GROUP BY e.source_id ORDER BY done DESC,evts DESC LIMIT 8');"
+        "rows=c.execute(sql,('video.delivered','video.processed','pending','processing','failed',week)).fetchall();"
+        "top=[{'id':r['id'],'title':r['title'] or str(r['id']),"
+        "'done':r['done'] or 0,'inq':r['inq'] or 0,"
+        "'paused':(r['pa'] is not None) and (r['resume_at'] is None or r['resume_at']>now),"
+        "'resume_at':r['resume_at']} for r in rows];"
+        "print(json.dumps({'active':active,'arch':arch,'sent':sent,'top':top}))"
+        % TGV_DB
     )
-    parts = (out or "").split()
-    srcs = parts[0] if len(parts) > 0 and parts[0].isdigit() else "н/д"
-    sent = parts[1] if len(parts) > 1 and parts[1].isdigit() else "н/д"
-    return (
+    data = host_run_json(f"python3 -c {shlex.quote(py)}", timeout=25)
+    if not isinstance(data, dict):
+        data = {"active": "н/д", "arch": "н/д", "sent": "н/д", "top": []}
+    top = data.get("top") if isinstance(data.get("top"), list) else []
+    text = (
         "📂 *TG-VIDEO — источники*\n\n"
-        f"🔢 Источников: `{srcs}`\n"
-        f"📤 Отправлено: `{sent}`\n\n"
-        "Полное редактирование — в Mini App.\n"
+        f"🔢 Активных: `{data.get('active')}` · Архив: `{data.get('arch')}`\n"
+        f"📤 Отправлено всего: `{data.get('sent')}`\n"
+    )
+    if top:
+        text += "\n🔥 *Активность за 7 дней:*\n"
+        for i, s in enumerate(top, 1):
+            line = f"{i}. `{s['title']}` — ✅ `{s['done']}`, очередь `{s['inq']}`"
+            if s.get("paused"):
+                if s.get("resume_at") is None:
+                    line += " ⏸∞"
+                else:
+                    line += (" ⏸до " + time.strftime(
+                        "%d.%m %H:%M", time.localtime(s["resume_at"])))
+            text += line + "\n"
+    else:
+        text += "\nСобытий за 7 дней не найдено."
+    text += (
+        "\n⏸/▶️ — пауза/возобновление источника (∞); "
+        "сроки и полное управление — в Mini App.\n"
         f"🔗 [Открыть Mini App]({TGV_PUBLIC_URL})"
     )
+    return text, top
+
+
+def tgv_sources_kb(top):
+    rows = []
+    for s in top[:8]:
+        name = s.get("title") or str(s.get("id"))
+        if len(name) > 24:
+            name = name[:23] + "…"
+        if s.get("paused"):
+            rows.append([InlineKeyboardButton("▶️ " + name,
+                                              callback_data=f"tgv_srr_{s['id']}")])
+        else:
+            rows.append([InlineKeyboardButton("⏸ " + name,
+                                              callback_data=f"tgv_srp_{s['id']}")])
+    rows.append([InlineKeyboardButton("🔄 Обновить", callback_data="tgv_src"),
+                 InlineKeyboardButton("◀️ Назад", callback_data="tgv_menu")])
+    return rows
 
 
 def tgv_categories_text() -> str:
@@ -3304,10 +3406,26 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif d == "tgv_monitor":
                 await edit(await asyncio.to_thread(tgv_monitor_text),
                            [[InlineKeyboardButton("🔄 Обновить", callback_data="tgv_monitor"),
-                             InlineKeyboardButton("◀️ Назад", callback_data="tgv_menu")]])
+                             InlineKeyboardButton("◀️ Назад", callback_data="tgv_menu")],
+                            [InlineKeyboardButton("🔗 Mini App", url=TGV_PUBLIC_URL)]])
             elif d == "tgv_src":
-                await edit(await asyncio.to_thread(tgv_sources_text),
-                           [[InlineKeyboardButton("◀️ Назад", callback_data="tgv_menu")]])
+                text, top = await asyncio.to_thread(tgv_sources_data)
+                await edit(text, tgv_sources_kb(top))
+            elif d.startswith("tgv_srp_") or d.startswith("tgv_srr_"):
+                try:
+                    sid = int(d.rsplit("_", 1)[1])
+                except ValueError:
+                    await q.answer("❌ Некорректный идентификатор источника", show_alert=True)
+                    return
+                paused = d.startswith("tgv_srp_")
+                ok = await asyncio.to_thread(tgv_source_set_paused, sid, paused)
+                await q.answer(
+                    "⏸ Источник на паузе" if (ok and paused)
+                    else ("▶️ Источник возобновлён" if ok else "❌ Не удалось"),
+                    show_alert=True)
+                if ok:
+                    text, top = await asyncio.to_thread(tgv_sources_data)
+                    await edit(text, tgv_sources_kb(top))
             elif d == "tgv_cats":
                 await edit(await asyncio.to_thread(tgv_categories_text),
                            [[InlineKeyboardButton("◀️ Назад", callback_data="tgv_menu")]])
