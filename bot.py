@@ -1118,14 +1118,20 @@ def tgv_queue_set_paused(paused: bool) -> bool:
     return bool(data) and str(data.get("value")) == v
 
 
-def tgv_source_set_paused(source_id: int, paused: bool) -> bool:
-    """Пауза/возобновление конкретного источника tg-video (B-8, 3.5.3).
+def tgv_source_set_paused(source_id: int, paused: bool, until: float | None = None) -> bool:
+    """Пауза/возобновление конкретного источника tg-video (B-8, 3.5.3; P2 3.5.5).
 
     Тот же паттерн, что и B5 (tgv_queue_set_paused): бот не может вызывать
     HTTP API tg-video (auth принимает только WebApp initData владельца),
     поэтому пишем то же, что PauseStore.pause/unpause (та же SQL в
     source_pause), плюс строку admin_audit в той же транзакции; результат
     проверяется повторным чтением (честный False при любой ошибке).
+
+    until=None  -> бессрочная пауза (resume_at=NULL);
+    until=<ts>  -> временная пауза до this ts (те же сроки, что Mini App:
+                   1ч/6ч/12ч/24ч). Повторная пауза обновляет resume_at
+                   (= now + срок), paused_at не меняется — идентично
+                   upsert'у PauseStore в Mini App.
     """
     if isinstance(source_id, bool):
         return False
@@ -1133,12 +1139,18 @@ def tgv_source_set_paused(source_id: int, paused: bool) -> bool:
         sid = int(source_id)
     except (TypeError, ValueError):
         return False
+    until_lit = "None"
+    if paused and until is not None:
+        try:
+            until_lit = "%.6f" % float(until)
+        except (TypeError, ValueError):
+            until_lit = "None"
     if paused:
         op = (
             "c.execute('INSERT INTO source_pause(source_id,paused_at,resume_at,reason) "
             "VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET "
             "resume_at=excluded.resume_at,reason=excluded.reason',"
-            "(%d,time.time(),None,'mysw_bot'));" % sid
+            "(%d,time.time(),%s,'mysw_bot'));" % (sid, until_lit)
         )
     else:
         op = "c.execute('DELETE FROM source_pause WHERE source_id=?',(%d,));" % sid
@@ -1410,7 +1422,166 @@ def tgv_sources_kb(top):
             rows.append([InlineKeyboardButton("⏸ " + name,
                                               callback_data=f"tgv_srp_{s['id']}")])
     rows.append([InlineKeyboardButton("🔄 Обновить", callback_data="tgv_src"),
-                 InlineKeyboardButton("◀️ Назад", callback_data="tgv_menu")])
+                 InlineKeyboardButton("📋 Все", callback_data="tgv_sfl")])
+    rows.append([InlineKeyboardButton("◀️ Назад", callback_data="tgv_menu")])
+    return rows
+
+
+# --- P2 3.5.5: выбор продолжительности паузы источника в боте (как в Mini App) ---
+# Те же сроки, что _resume_ts в Mini App (app/api/ops.py): 1ч/6ч/12ч/24ч/бессрочно.
+TGV_PAUSE_DURATIONS = (
+    ("1h", "1 ч", 3600),
+    ("6h", "6 ч", 6 * 3600),
+    ("12h", "12 ч", 12 * 3600),
+    ("24h", "24 ч", 24 * 3600),
+    ("inf", "♾️ Бессрочно", None),
+)
+TGV_PAUSE_SECONDS = {code: secs for code, _label, secs in TGV_PAUSE_DURATIONS}
+
+
+def tgv_source_name(source_id) -> str:
+    """Название источника (свежее events.source_title), как в tgv_sources_data."""
+    try:
+        sid = int(source_id)
+    except (TypeError, ValueError):
+        return str(source_id)
+    py = (
+        "import sqlite3,json;c=sqlite3.connect(%r,timeout=15);"
+        "r=c.execute('SELECT source_title FROM events WHERE source_id=%d "
+        "AND source_title IS NOT NULL ORDER BY ts DESC LIMIT 1').fetchone();"
+        "print(json.dumps({'name': r[0] if r else None}))" % (TGV_DB, sid)
+    )
+    data = host_run_json(f"python3 -c {shlex.quote(py)}", timeout=15)
+    name = (data.get("name") or "").strip() if isinstance(data, dict) else ""
+    return name or str(sid)
+
+
+def tgv_pause_duration_kb(source_id: int):
+    """Меню выбора срока паузы для конкретного источника (P2 3.5.5)."""
+    rows, line = [], []
+    for code, label, _secs in TGV_PAUSE_DURATIONS:
+        line.append(InlineKeyboardButton(label, callback_data=f"tgv_spd_{source_id}_{code}"))
+        if len(line) == 2:
+            rows.append(line)
+            line = []
+    if line:
+        rows.append(line)
+    rows.append([InlineKeyboardButton("◀️ К источникам", callback_data="tgv_src")])
+    return rows
+
+
+def tgv_pause_confirm_text(name: str, until: float | None) -> str:
+    if until is None:
+        return f"⏸ *{name}*\nПауза: **бессрочно** (до возобновления)"
+    end = time.strftime("%d.%m.%Y %H:%M", time.localtime(until))
+    return f"⏸ *{name}*\nПауза установлена до **{end}**"
+
+
+# --- P3 3.5.5: полный список источников (пагинация/сортировка/фильтр) ---
+TGV_FULL_PER_PAGE = 10
+TGV_SORT_LABELS = {"a": "📊 активность", "n": "🏷 имя"}
+TGV_FILTER_LABELS = {"all": "Все", "act": "⚪ Активные", "pau": "⏸ На паузе"}
+_TGV_VIEW = {}  # chat_id -> ("top",) | ("full", sort, filt, page); last tg-video view
+
+
+def tgv_sources_all() -> list:
+    """P3 3.5.5: ВСЕ активные источники (не только top-8) для полного списка.
+
+    Те же источники данных, что и tgv_sources_data (таблица sources + events
+    для имени/активности + source_pause для паузы), но возвращает каждый
+    источник, чтобы UI мог пагинировать/сортировать/фильтровать локально.
+    Чистое read-only чтение одним запросом; SQL — одна строка (без фрагментов).
+    """
+    py = '''import sqlite3,json,time
+c=sqlite3.connect(%r,timeout=15);c.row_factory=sqlite3.Row
+now=time.time();week=now-7*86400
+sql=("SELECT s.channel_id AS id,"
+     "(SELECT source_title FROM events e WHERE e.source_id=s.channel_id AND e.source_title IS NOT NULL ORDER BY e.ts DESC LIMIT 1) AS title,"
+     "(SELECT COUNT(*) FROM events e WHERE e.source_id=s.channel_id AND e.etype IN (?,?) AND e.ts>=?) AS done,"
+     "(SELECT COUNT(*) FROM queue q WHERE q.source_id=s.channel_id AND q.status IN (?,?,?)) AS inq,"
+     "(SELECT sp.paused_at FROM source_pause sp WHERE sp.source_id=s.channel_id) AS pa,"
+     "(SELECT sp.resume_at FROM source_pause sp WHERE sp.source_id=s.channel_id) AS resume_at"
+     " FROM sources s")
+rows=c.execute(sql,('video.delivered','video.processed',week,'pending','processing','failed')).fetchall()
+out=[{'id':r['id'],'title':r['title'] or ('Источник '+str(r['id'])),'done':r['done'] or 0,'inq':r['inq'] or 0,'paused':(r['pa'] is not None) and (r['resume_at'] is None or r['resume_at']>now),'resume_at':r['resume_at']} for r in rows]
+print(json.dumps(out))''' % TGV_DB
+    data = host_run_json(f"python3 -c {shlex.quote(py)}", timeout=25)
+    return data if isinstance(data, list) else []
+
+
+def tgv_sources_page(items, sort="a", filt="all", page=1, per_page=None):
+    """Фильтр + сортировка + пагинация списка источников (на стороне бота)."""
+    per_page = per_page or TGV_FULL_PER_PAGE
+    try:
+        page = max(1, int(page))
+    except (TypeError, ValueError):
+        page = 1
+    flt = [s for s in items
+           if (filt == "all" or (filt == "act" and not s.get("paused"))
+               or (filt == "pau" and s.get("paused")))]
+    if sort == "n":
+        flt = sorted(flt, key=lambda s: (s.get("title") or "").lower())
+    else:  # activity: done desc, inq desc, then name
+        flt = sorted(flt, key=lambda s: (-(s.get("done") or 0),
+                                         -(s.get("inq") or 0),
+                                         (s.get("title") or "").lower()))
+    total = len(flt)
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = min(page, pages)
+    start = (page - 1) * per_page
+    return flt[start:start + per_page], total, pages, page
+
+
+def tgv_sources_full_text(page_items, page, pages, sort, filt, total) -> str:
+    lines = [
+        "📋 *Все источники* — стр. {0}/{1}".format(page, pages),
+        "{0} · {1} · всего: {2}".format(TGV_SORT_LABELS.get(sort, sort),
+                                        TGV_FILTER_LABELS.get(filt, filt), total),
+        "",
+    ]
+    if page_items:
+        for i, s in enumerate(page_items, (page - 1) * TGV_FULL_PER_PAGE + 1):
+            line = "{0}. `{1}` — ✅ `{2}".format(i, s.get("title"), s.get("done") or 0)
+            if s.get("inq"):
+                line += ", оч. `{0}`".format(s["inq"])
+            if s.get("paused"):
+                if s.get("resume_at") is None:
+                    line += " ⏸∞"
+                else:
+                    line += " ⏸до " + time.strftime("%d.%m %H:%M", time.localtime(s["resume_at"]))
+            lines.append(line)
+    else:
+        lines.append("— пусто —")
+    return "\n".join(lines)
+
+
+def tgv_sources_full_kb(page_items, page, pages, sort, filt):
+    rows = []
+    for s in page_items:
+        name = s.get("title") or str(s.get("id"))
+        if len(name) > 22:
+            name = name[:21] + "…"
+        if s.get("paused"):
+            rows.append([InlineKeyboardButton("▶️ " + name, callback_data=f"tgv_srr_{s['id']}")])
+        else:
+            rows.append([InlineKeyboardButton("⏸ " + name, callback_data=f"tgv_srp_{s['id']}")])
+    nav = []
+    if page > 1:
+        nav.append(InlineKeyboardButton("← стр.", callback_data=f"tgv_sf_{sort}_{filt}_{page - 1}"))
+    if page < pages:
+        nav.append(InlineKeyboardButton("стр. →", callback_data=f"tgv_sf_{sort}_{filt}_{page + 1}"))
+    if nav:
+        rows.append(nav)
+    other_sort = "n" if sort == "a" else "a"
+    next_filt = {"all": "act", "act": "pau", "pau": "all"}.get(filt, "all")
+    rows.append([
+        InlineKeyboardButton(TGV_SORT_LABELS.get(sort, "📊"), callback_data=f"tgv_sf_{other_sort}_{filt}_{page}"),
+        InlineKeyboardButton(TGV_FILTER_LABELS.get(filt, "Все"), callback_data=f"tgv_sf_{sort}_{next_filt}_{page}"),
+    ])
+    rows.append([
+        InlineKeyboardButton("🔥 Топ-8", callback_data="tgv_src"),
+        InlineKeyboardButton("◀️ Назад", callback_data="tgv_menu"),
+    ])
     return rows
 
 
@@ -3029,6 +3200,7 @@ async def tgvideo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     d = q.data
+    chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
     if not user_is_admin(q.from_user.id):
         await q.answer("Нет доступа.", show_alert=True)
         return
@@ -3061,6 +3233,20 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         await q.message.reply_text(text, reply_markup=markup)
+
+    async def refresh_tgv_view(confirm: str):
+        # P3 3.5.5: после операции с источником показать то же самое представление,
+        # которое пользователь смотрел (top-8 или полный список на той же стр./сортировке).
+        view = _TGV_VIEW.get(chat_id, ("top",))
+        if view and view[0] == "full":
+            _, sort, filt, page = view
+            items = await asyncio.to_thread(tgv_sources_all)
+            p_items, total, pages, page = tgv_sources_page(items, sort, filt, page)
+            await edit(confirm + "\n\n" + tgv_sources_full_text(p_items, page, pages, sort, filt, total),
+                       tgv_sources_full_kb(p_items, page, pages, sort, filt))
+        else:
+            text, top = await asyncio.to_thread(tgv_sources_data)
+            await edit(confirm + "\n\n" + text, tgv_sources_kb(top))
 
     # Файловый менеджер
     if d.startswith("fs_"):
@@ -3409,23 +3595,68 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                              InlineKeyboardButton("◀️ Назад", callback_data="tgv_menu")],
                             [InlineKeyboardButton("🔗 Mini App", url=TGV_PUBLIC_URL)]])
             elif d == "tgv_src":
+                _TGV_VIEW[chat_id] = ("top",)
                 text, top = await asyncio.to_thread(tgv_sources_data)
                 await edit(text, tgv_sources_kb(top))
-            elif d.startswith("tgv_srp_") or d.startswith("tgv_srr_"):
+            elif d == "tgv_sfl" or d.startswith("tgv_sf_"):
+                # P3 3.5.5: полный список источников (пагинация/сортировка/фильтр)
+                sort, filt, page = "a", "all", 1
+                if d.startswith("tgv_sf_"):
+                    parts = d.split("_")
+                    if len(parts) == 5 and parts[2] in ("a", "n") \
+                            and parts[3] in ("all", "act", "pau"):
+                        try:
+                            sort, filt, page = parts[2], parts[3], max(1, int(parts[4]))
+                        except ValueError:
+                            pass
+                items = await asyncio.to_thread(tgv_sources_all)
+                p_items, total, pages, page = tgv_sources_page(items, sort, filt, page)
+                _TGV_VIEW[chat_id] = ("full", sort, filt, page)
+                await edit(tgv_sources_full_text(p_items, page, pages, sort, filt, total),
+                           tgv_sources_full_kb(p_items, page, pages, sort, filt))
+            elif d.startswith("tgv_srp_"):
+                # «Пауза» для источника -> меню выбора срока (P2 3.5.5)
                 try:
                     sid = int(d.rsplit("_", 1)[1])
                 except ValueError:
                     await q.answer("❌ Некорректный идентификатор источника", show_alert=True)
                     return
-                paused = d.startswith("tgv_srp_")
-                ok = await asyncio.to_thread(tgv_source_set_paused, sid, paused)
-                await q.answer(
-                    "⏸ Источник на паузе" if (ok and paused)
-                    else ("▶️ Источник возобновлён" if ok else "❌ Не удалось"),
-                    show_alert=True)
+                name = await asyncio.to_thread(tgv_source_name, sid)
+                await edit(f"⏸ *Пауза: {name}*\n\nВыберите продолжительность:",
+                           tgv_pause_duration_kb(sid))
+            elif d.startswith("tgv_spd_"):
+                # Пауза с сроком: tgv_spd_{id}_{code} (code: 1h/6h/12h/24h/inf)
+                try:
+                    _p, sid_s, code = d.rsplit("_", 2)
+                    sid = int(sid_s)
+                    secs = TGV_PAUSE_SECONDS[code]
+                except (ValueError, KeyError):
+                    await q.answer("❌ Некорректный запрос паузы", show_alert=True)
+                    return
+                until = None if secs is None else time.time() + secs
+                name = await asyncio.to_thread(tgv_source_name, sid)
+                ok = await asyncio.to_thread(tgv_source_set_paused, sid, True, until)
                 if ok:
-                    text, top = await asyncio.to_thread(tgv_sources_data)
-                    await edit(text, tgv_sources_kb(top))
+                    await q.answer("⏸ Пауза установлена")
+                    await refresh_tgv_view(tgv_pause_confirm_text(name, until))
+                else:
+                    await q.answer("❌ Не удалось установить паузу", show_alert=True)
+                    await edit(f"⏸ *Пауза: {name}*\n\nВыберите продолжительность:",
+                               tgv_pause_duration_kb(sid))
+            elif d.startswith("tgv_srr_"):
+                # Возобновление источника (идемпотентно: повторный resume — no-op)
+                try:
+                    sid = int(d.rsplit("_", 1)[1])
+                except ValueError:
+                    await q.answer("❌ Некорректный идентификатор источника", show_alert=True)
+                    return
+                name = await asyncio.to_thread(tgv_source_name, sid)
+                ok = await asyncio.to_thread(tgv_source_set_paused, sid, False)
+                if ok:
+                    await q.answer("▶️ Источник возобновлён")
+                    await refresh_tgv_view(f"▶️ *{name}*\nИсточник возобновлён.")
+                else:
+                    await q.answer("❌ Не удалось возобновить источник", show_alert=True)
             elif d == "tgv_cats":
                 await edit(await asyncio.to_thread(tgv_categories_text),
                            [[InlineKeyboardButton("◀️ Назад", callback_data="tgv_menu")]])

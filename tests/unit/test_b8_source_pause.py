@@ -211,3 +211,109 @@ def test_sources_data_survives_host_failure(monkeypatch):
     text, top = bot.tgv_sources_data()
     assert top == []
     assert "н/д" in text  # graceful degradation, no crash
+
+
+# --- P2 3.5.5: timed pause durations in the bot (aligned with Mini App) ---
+
+def test_timed_pause_24h_sets_resume_at(scratch):
+    import time as _t
+    target = _t.time() + 24 * 3600
+    assert bot.tgv_source_set_paused(SID, True, until=target) is True
+    c = _conn(scratch)
+    row = c.execute("SELECT resume_at FROM source_pause WHERE source_id=?", (SID,)).fetchone()
+    assert row is not None and row[0] is not None
+    assert abs(row[0] - target) < 1.0  # within clock granularity
+    assert c.execute(
+        "SELECT COUNT(*) FROM admin_audit WHERE action='source.pause'"
+    ).fetchone()[0] == 1
+    c.close()
+
+
+def test_indefinite_pause_resume_at_null(scratch):
+    assert bot.tgv_source_set_paused(SID, True, until=None) is True
+    c = _conn(scratch)
+    assert c.execute(
+        "SELECT resume_at FROM source_pause WHERE source_id=?", (SID,)
+    ).fetchone()[0] is None
+    c.close()
+
+
+def test_all_durations_match_miniapp_offsets(scratch):
+    # The bot's duration offsets must equal the Mini App's _resume_ts
+    # (app/api/ops.py): 1h/6h/12h/24h; indefinite -> None.
+    import time as _t
+    expected = {"1h": 3600, "6h": 6 * 3600, "12h": 12 * 3600, "24h": 24 * 3600, "inf": None}
+    assert bot.TGV_PAUSE_SECONDS == expected
+    for code, secs in expected.items():
+        until = None if secs is None else _t.time() + secs
+        assert bot.tgv_source_set_paused(SID, True, until=until) is True
+        c = _conn(scratch)
+        ra = c.execute("SELECT resume_at FROM source_pause WHERE source_id=?", (SID,)).fetchone()[0]
+        if secs is None:
+            assert ra is None
+        else:
+            assert ra is not None
+        c.close()
+        bot.tgv_source_set_paused(SID, False)  # clear between iterations
+
+
+def test_re_pause_updates_resume_at_keeps_paused_at(scratch):
+    import time as _t
+    t1 = _t.time() + 24 * 3600
+    bot.tgv_source_set_paused(SID, True, until=t1)
+    c = _conn(scratch)
+    paused_at_1 = c.execute("SELECT paused_at FROM source_pause WHERE source_id=?", (SID,)).fetchone()[0]
+    c.close()
+    t2 = _t.time() + 3600
+    assert bot.tgv_source_set_paused(SID, True, until=t2) is True
+    c = _conn(scratch)
+    row = c.execute("SELECT paused_at, resume_at FROM source_pause WHERE source_id=?", (SID,)).fetchone()
+    assert abs(row[0] - paused_at_1) < 1.0  # paused_at unchanged (first pause)
+    assert abs(row[1] - t2) < 1.0           # resume_at reset to the new value
+    assert row[1] < t1                       # now shorter
+    c.close()
+
+
+def test_resume_idempotent_no_error(scratch):
+    import time as _t
+    bot.tgv_source_set_paused(SID, True, until=_t.time() + 3600)
+    assert bot.tgv_source_set_paused(SID, False) is True
+    assert bot.tgv_source_set_paused(SID, False) is True  # 2nd resume = no-op, still ok
+    c = _conn(scratch)
+    assert c.execute("SELECT COUNT(*) FROM source_pause").fetchone()[0] == 0
+    assert c.execute(
+        "SELECT COUNT(*) FROM admin_audit WHERE action='source.resume'"
+    ).fetchone()[0] == 2  # each resume recorded, no error state
+    c.close()
+
+
+def test_duration_menu_kb_shape(scratch):
+    kb = bot.tgv_pause_duration_kb(123)
+    cb = [btn.callback_data for row in kb for btn in row]
+    for code in ("1h", "6h", "12h", "24h", "inf"):
+        assert f"tgv_spd_123_{code}" in cb
+    assert "tgv_src" in cb  # back to the sources list
+    assert len(cb) == 6     # 5 durations + 1 back
+
+
+def test_pause_confirm_text_timed_and_indefinite(scratch):
+    import time as _t
+    inf = bot.tgv_pause_confirm_text("Alpha", None)
+    assert "бессрочно" in inf and "Alpha" in inf
+    t = _t.time() + 24 * 3600
+    timed = bot.tgv_pause_confirm_text("Alpha", t)
+    end = _t.strftime("%d.%m.%Y %H:%M", _t.localtime(t))
+    assert end in timed and "Alpha" in timed and "бессрочно" not in timed
+
+
+def test_source_name_from_events_and_fallback(scratch):
+    import time as _t
+    c = _conn(scratch)
+    c.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+              "ts REAL NOT NULL, etype TEXT NOT NULL, source_id INTEGER, source_title TEXT)")
+    c.execute("INSERT INTO events(ts, etype, source_id, source_title) "
+              "VALUES(?, 'video.delivered', ?, 'My Channel')", (_t.time(), SID))
+    c.commit(); c.close()
+    assert bot.tgv_source_name(SID) == "My Channel"
+    assert bot.tgv_source_name(999999) == "999999"  # no events -> id fallback
+    assert bot.tgv_source_name("bad-id") == "bad-id"  # non-numeric -> as-is

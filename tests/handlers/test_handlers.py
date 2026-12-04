@@ -171,6 +171,61 @@ def test_tgv_source_pause_callbacks_deny_non_admin(monkeypatch):
         assert q.edits == []
 
 
+def test_tgv_pause_duration_flow(monkeypatch):
+    """P2 3.5.5: pause-with-duration flow (source -> menu -> choose -> confirm -> resume)."""
+    import time as _t
+    _iso(monkeypatch, auth={1}, admin={1})
+    monkeypatch.setattr(bot, "tgv_source_name", lambda sid: "Test Channel")
+    calls = []
+    monkeypatch.setattr(
+        bot, "tgv_source_set_paused",
+        lambda sid, paused, until=None: (calls.append((sid, paused, until)) or True))
+    monkeypatch.setattr(
+        bot, "tgv_sources_data",
+        lambda: ("LIST-TEXT", [{"id": 123, "title": "Test Channel", "done": 0,
+                                "inq": 0, "paused": True, "resume_at": None}]))
+
+    # Step 1: tap "pause" for a source -> duration menu (no pause applied yet)
+    upd = StubUpdate(1, callback_data="tgv_srp_123")
+    run(bot.callback(upd, StubContext()))
+    edits = upd.callback_query.edits
+    assert any("Выберите продолжительность" in e for e in edits)
+    assert any("Test Channel" in e for e in edits)
+    assert calls == []
+
+    # Step 2: choose 24h -> pause applied with until ~ now+24h, confirm + refreshed list
+    before = _t.time()
+    upd2 = StubUpdate(1, callback_data="tgv_spd_123_24h")
+    run(bot.callback(upd2, StubContext()))
+    assert len(calls) == 1
+    sid, paused, until = calls[0]
+    assert sid == 123 and paused is True
+    assert until is not None
+    assert 23 * 3600 < (until - before) < 25 * 3600
+    edits2 = upd2.callback_query.edits
+    assert any("Пауза установлена до" in e for e in edits2)
+    assert any("LIST-TEXT" in e for e in edits2)  # list refreshed after the action
+
+    # Step 3: resume (idempotent path) -> tgv_source_set_paused(sid, False)
+    upd3 = StubUpdate(1, callback_data="tgv_srr_123")
+    run(bot.callback(upd3, StubContext()))
+    assert calls[-1][:2] == (123, False)
+
+
+def test_tgv_pause_invalid_callback_rejected(monkeypatch):
+    """P2 3.5.5: a malformed tgv_spd_ payload must not raise / must not pause."""
+    _iso(monkeypatch, auth={1}, admin={1})
+    calls = []
+    monkeypatch.setattr(
+        bot, "tgv_source_set_paused",
+        lambda sid, paused, until=None: (calls.append(1) or True))
+    monkeypatch.setattr(bot, "tgv_source_name", lambda sid: "x")
+    upd = StubUpdate(1, callback_data="tgv_spd_abc_99x")  # bad id + bad code
+    run(bot.callback(upd, StubContext()))
+    assert calls == []  # no pause attempted
+    assert upd.callback_query.answers and upd.callback_query.answers[-1][1] is True
+
+
 def test_handle_text_correct_password_creates_session(monkeypatch):
     _iso(monkeypatch)
     ctx = StubContext()
@@ -220,3 +275,41 @@ def test_fs_blocked_paths():
         assert bot.fs_is_blocked_path(p) is True, p
     for p in ["/home", "/tmp", "/process", "/runtime", "/"]:
         assert bot.fs_is_blocked_path(p) is False, p
+
+
+# --- P3 3.5.5: полный список источников (пагинация/сортировка/фильтр) ---
+
+def test_tgv_sfl_full_list(monkeypatch):
+    _iso(monkeypatch, auth={1}, admin={1})
+    data = [
+        {"id": 1, "title": "Alpha", "done": 10, "inq": 1, "paused": False, "resume_at": None},
+        {"id": 2, "title": "Beta", "done": 5, "inq": 0, "paused": True, "resume_at": None},
+    ]
+    monkeypatch.setattr(bot, "tgv_sources_all", lambda: data)
+    upd = StubUpdate(1, callback_data="tgv_sfl")
+    run(bot.callback(upd, StubContext()))
+    edits = upd.callback_query.edits
+    assert any("Все источники" in e for e in edits)
+    assert any("Alpha" in e and "Beta" in e for e in edits)
+
+
+def test_tgv_sf_pagination_page2(monkeypatch):
+    _iso(monkeypatch, auth={1}, admin={1})
+    big = [{"id": i, "title": f"S{i:02d}", "done": i, "inq": 0, "paused": False, "resume_at": None}
+           for i in range(1, 26)]  # 25 источников -> 3 страницы
+    monkeypatch.setattr(bot, "tgv_sources_all", lambda: big)
+    upd = StubUpdate(1, callback_data="tgv_sf_a_all_2")
+    run(bot.callback(upd, StubContext()))
+    e2 = [e for e in upd.callback_query.edits if "стр. 2/3" in e]
+    assert e2
+    assert "S15" in e2[0] and "S06" in e2[0] and "S25" not in e2[0]  # стр. 2 = S15..S06
+
+
+def test_tgv_sf_invalid_params_fallback_to_default(monkeypatch):
+    _iso(monkeypatch, auth={1}, admin={1})
+    data = [{"id": 1, "title": "Alpha", "done": 1, "inq": 0, "paused": False, "resume_at": None}]
+    monkeypatch.setattr(bot, "tgv_sources_all", lambda: data)
+    upd = StubUpdate(1, callback_data="tgv_sf_zzz_zzz_abc")  # некорректные параметры
+    run(bot.callback(upd, StubContext()))
+    edits = upd.callback_query.edits
+    assert any("Все источники" in e and "стр. 1/1" in e for e in edits)  # fallback a/all/1
