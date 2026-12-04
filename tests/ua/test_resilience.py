@@ -178,3 +178,141 @@ def test_screen_is_retried_after_gateway_error(monkeypatch):
     assert FlakyQuery.attempts == 3
     assert screens, rec.calls
     assert screens[-1]["text"]
+
+
+# --- 3.5.4: polling observability (long outages must be visible, no spam) ---
+
+class _Clock:
+    def __init__(self, start=1_000_000.0):
+        self.now = start
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, secs):
+        self.now += secs
+
+
+class _FailingBotAPI:
+    """get_me always raises (simulates network / API proxy down)."""
+
+    def __init__(self, msg="TimeoutError: connect timed out"):
+        self.msg = msg
+        self.pings = 0
+
+    async def get_me(self):
+        self.pings += 1
+        raise Exception(self.msg)
+
+
+def _base_poll_state():
+    return {"failures": 0, "restarts": 0, "last_ok": None, "last_error": None,
+            "last_success": None, "unavailable_since": None, "last_retry_log": None}
+
+
+def test_outage_alive_task_is_observed_not_restarted(tmp_data_dir, monkeypatch, capsys):
+    """Task alive but API unreachable -> clear log, honest heartbeat, NO restart."""
+    import asyncio, types
+    hb = os.path.join(tmp_data_dir, "polling_heartbeat.json")
+    monkeypatch.setattr(bot, "HEARTBEAT_FILE", hb)
+    monkeypatch.setattr(bot, "_poll_restart_lock", None)
+    monkeypatch.setattr(bot, "_poll_state", _base_poll_state())
+    updater = _FakeUpdater(True, False)          # task alive
+    api = _FailingBotAPI()                        # network down
+    app = types.SimpleNamespace(updater=updater, bot=api)
+    asyncio.run(bot.poll_watchdog(_Ctx(app)))
+    out = capsys.readouterr().out
+    # A clear, greppable state-transition event appears exactly once.
+    assert out.count("polling_unavailable") == 1
+    assert "API unreachable" in out
+    # No misleading recovery claim, and no restart churn.
+    assert "polling_recovered" not in out
+    assert "polling_watchdog_restart" not in out
+    assert updater.starts == [] and updater.stops == 0
+    data = json.load(open(hb, encoding="utf-8"))
+    assert data["polling"] is False               # honest: bot is NOT receiving
+    assert bot._poll_state["unavailable_since"] is not None
+
+
+def test_outage_then_recovery_reports_duration(tmp_data_dir, monkeypatch, capsys):
+    """Unavailable then recovered -> exactly one recovered log with ~duration."""
+    import asyncio, types
+    hb = os.path.join(tmp_data_dir, "polling_heartbeat.json")
+    monkeypatch.setattr(bot, "HEARTBEAT_FILE", hb)
+    monkeypatch.setattr(bot, "_poll_restart_lock", None)
+    clock = _Clock()
+    monkeypatch.setattr(bot.time, "time", clock)
+    monkeypatch.setattr(bot, "_poll_state", _base_poll_state())
+    updater = _FakeUpdater(True, False)
+    app = types.SimpleNamespace(updater=updater, bot=_FailingBotAPI())
+    asyncio.run(bot.poll_watchdog(_Ctx(app)))          # t=0: goes unavailable
+    clock.advance(20 * 60)                              # 20-minute outage
+    app = types.SimpleNamespace(updater=updater, bot=_FakeBotAPI())  # recovers
+    out_before = capsys.readouterr().out
+    asyncio.run(bot.poll_watchdog(_Ctx(app)))          # t=20min: recovers
+    out = capsys.readouterr().out
+    assert out.count("polling_recovered") == 1
+    assert "20 min" in out
+    assert bot._poll_state["unavailable_since"] is None
+    data = json.load(open(hb, encoding="utf-8"))
+    assert data["polling"] is True
+
+
+def test_retry_log_is_rate_limited(tmp_data_dir, monkeypatch, capsys):
+    """Repeated failed probes log once (unavailable) then only every interval."""
+    import asyncio, types
+    hb = os.path.join(tmp_data_dir, "polling_heartbeat.json")
+    monkeypatch.setattr(bot, "HEARTBEAT_FILE", hb)
+    monkeypatch.setattr(bot, "_poll_restart_lock", None)
+    clock = _Clock()
+    monkeypatch.setattr(bot.time, "time", clock)
+    monkeypatch.setattr(bot, "_poll_state", _base_poll_state())
+    updater = _FakeUpdater(True, False)
+    app = types.SimpleNamespace(updater=updater, bot=_FailingBotAPI())
+    for _ in range(3):                       # 3 cycles within the 5-min window
+        asyncio.run(bot.poll_watchdog(_Ctx(app)))
+        clock.advance(bot.POLL_WATCH_INTERVAL)
+    out = capsys.readouterr().out
+    assert out.count("polling_unavailable") == 1
+    assert out.count("polling_retrying") == 0   # within window: no retry spam
+    clock.advance(bot.POLL_RETRY_LOG_INTERVAL)  # cross the window
+    asyncio.run(bot.poll_watchdog(_Ctx(app)))
+    out = capsys.readouterr().out
+    assert out.count("polling_retrying") == 1
+
+
+def test_restart_requires_real_reachability(tmp_data_dir, monkeypatch, capsys):
+    """start_polling returns but get_me still fails -> NOT declared restored."""
+    import asyncio, types
+    hb = os.path.join(tmp_data_dir, "polling_heartbeat.json")
+    monkeypatch.setattr(bot, "HEARTBEAT_FILE", hb)
+    monkeypatch.setattr(bot, "_poll_state", _base_poll_state())
+    monkeypatch.setattr(bot.asyncio, "sleep", _no_sleep)
+    exited = []
+    monkeypatch.setattr(bot.os, "_exit", lambda code: exited.append(code))
+    updater = _FakeUpdater(True, False)
+    app = types.SimpleNamespace(updater=updater, bot=_FailingBotAPI())
+    asyncio.run(bot.restart_polling(app))
+    # 5 attempts all started but stayed unreachable -> gave up for container restart.
+    assert exited == [1]
+    assert bot._poll_state["restarts"] == 0
+    out = capsys.readouterr().out
+    assert "API still unreachable" in out
+    assert "polling_recovered" not in out
+
+
+def test_restart_success_verified_by_probe(tmp_data_dir, monkeypatch, capsys):
+    """start_polling returns and get_me succeeds -> honest recovery."""
+    import asyncio, types
+    hb = os.path.join(tmp_data_dir, "polling_heartbeat.json")
+    monkeypatch.setattr(bot, "HEARTBEAT_FILE", hb)
+    monkeypatch.setattr(bot, "_poll_state", _base_poll_state())
+    monkeypatch.setattr(bot.asyncio, "sleep", _no_sleep)
+    updater = _FakeUpdater(True, False)
+    app = types.SimpleNamespace(updater=updater, bot=_FakeBotAPI())
+    ok = asyncio.run(bot.restart_polling(app))
+    assert ok is True
+    assert bot._poll_state["restarts"] == 1
+    assert "polling_recovered" in capsys.readouterr().out
+    data = json.load(open(hb, encoding="utf-8"))
+    assert data["polling"] is True

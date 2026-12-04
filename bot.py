@@ -4102,8 +4102,10 @@ def write_heartbeat(healthy: bool, note: str = "") -> None:
             "iso": datetime.now().isoformat(timespec="seconds"),
             "polling": bool(healthy),
             "note": str(note)[:200],
-            "restarts": _poll_state["restarts"],
-            "failures": _poll_state["failures"],
+            "restarts": _poll_state.get("restarts", 0),
+            "failures": _poll_state.get("failures", 0),
+            "last_success": _poll_state.get("last_success"),
+            "last_error": _poll_state.get("last_error"),
         }
         tmp_path = HEARTBEAT_FILE + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as fh:
@@ -4117,7 +4119,7 @@ async def restart_polling(app) -> bool:
     updater = getattr(app, "updater", None)
     if updater is None:
         return False
-    print("watchdog: restarting telegram polling", flush=True)
+    print("watchdog: polling_watchdog_restart (polling task stopped; forcing restart)", flush=True)
     try:
         if getattr(updater, "running", False):
             await updater.stop()
@@ -4136,14 +4138,28 @@ async def restart_polling(app) -> bool:
             )
         except Exception as exc:
             _poll_state["last_error"] = str(exc)[:200]
-            print("watchdog: attempt %d failed: %s" % (attempt, exc), flush=True)
+            print("watchdog: restart attempt %d/5 start failed: %s" % (attempt, exc), flush=True)
+            continue
+        # start_polling with bootstrap_retries=-1 returns immediately even when
+        # the network/API is down, so a returned coroutine is NOT proof the bot
+        # actually talks to Telegram. Verify with a real probe first; otherwise
+        # a 20-minute outage would log a misleading "polling restored".
+        try:
+            await app.bot.get_me()
+        except Exception as exc:
+            _poll_state["last_error"] = str(exc)[:200]
+            print("watchdog: restart attempt %d/5 started but API still unreachable: %s"
+                  % (attempt, exc), flush=True)
             continue
         _poll_state["restarts"] += 1
         _poll_state["failures"] = 0
-        print("watchdog: polling restored", flush=True)
+        _poll_state["last_success"] = int(time.time())
+        _poll_state["unavailable_since"] = None
+        _poll_state["last_retry_log"] = None
+        print("watchdog: polling_recovered after restart", flush=True)
         write_heartbeat(True, "restarted")
         return True
-    print("watchdog: polling NOT restored, exiting for container restart", flush=True)
+    print("watchdog: polling NOT restored after 5 attempts, exiting for container restart", flush=True)
     write_heartbeat(False, "restart failed")
     os._exit(1)
 async def poll_watchdog(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4153,21 +4169,55 @@ async def poll_watchdog(context: ContextTypes.DEFAULT_TYPE) -> None:
         _poll_restart_lock = asyncio.Lock()
     if _poll_restart_lock.locked():
         return
-    healthy = polling_is_healthy(app)
-    if healthy:
+    now = int(time.time())
+    task_healthy = polling_is_healthy(app)
+
+    # Reachability probe. The polling *task* can be "alive" (retrying inside
+    # PTB) while the network or the API proxy is down, so a live task alone
+    # does not mean the bot is receiving updates. get_me travels the same
+    # proxy path as getUpdates and is the cheapest real probe.
+    reachable = False
+    if task_healthy:
         try:
             await app.bot.get_me()
-            _poll_state["failures"] = 0
-            _poll_state["last_ok"] = int(time.time())
+            reachable = True
         except Exception as exc:
-            _poll_state["failures"] += 1
             _poll_state["last_error"] = str(exc)[:200]
-            if _poll_state["failures"] >= 2:
-                healthy = False
-    else:
-        _poll_state["failures"] += 1
-    write_heartbeat(healthy, _poll_state.get("last_error") or "")
+    healthy = task_healthy and reachable
+
     if healthy:
+        _poll_state["failures"] = 0
+        _poll_state["last_ok"] = now
+        _poll_state["last_success"] = now
+        since = _poll_state.get("unavailable_since")
+        if since is not None:
+            print("watchdog: polling_recovered after ~%d min" % max(0, (now - int(since)) // 60),
+                  flush=True)
+            _poll_state["unavailable_since"] = None
+            _poll_state["last_retry_log"] = None
+        write_heartbeat(True, "")
+        return
+
+    # --- Unhealthy: the task died, or the API is unreachable. ---
+    _poll_state["failures"] += 1
+    since = _poll_state.get("unavailable_since")
+    if since is None:
+        _poll_state["unavailable_since"] = now
+        _poll_state["last_retry_log"] = now
+        kind = "polling task stopped" if not task_healthy else "API unreachable"
+        print("watchdog: polling_unavailable (%s): %s"
+              % (kind, _poll_state.get("last_error") or "unknown"), flush=True)
+    elif now - int(_poll_state.get("last_retry_log") or 0) >= POLL_RETRY_LOG_INTERVAL:
+        print("watchdog: polling_retrying for ~%d min, %d consecutive failed probes"
+              % (max(0, (now - int(since)) // 60), _poll_state["failures"]), flush=True)
+        _poll_state["last_retry_log"] = now
+
+    write_heartbeat(healthy, _poll_state.get("last_error") or "unavailable")
+
+    if task_healthy:
+        # Task is alive and keeps retrying getUpdates on its own
+        # (bootstrap_retries=-1). Restarting it during a network outage does
+        # not help and only churns the process, so we just observe and log.
         return
     async with _poll_restart_lock:
         if polling_is_healthy(app):
@@ -4203,7 +4253,11 @@ HEARTBEAT_FILE = os.path.join(DATA_DIR, "polling_heartbeat.json")
 POLL_WATCH_INTERVAL = 60
 POLL_HEARTBEAT_STALE = 300
 POLL_HEARTBEAT_MAX_AGE = 600
-_poll_state = {"failures": 0, "restarts": 0, "last_ok": None, "last_error": None}
+# Minimum gap between "polling_retrying" summary logs so a long outage is
+# visible (every ~5 min) without spamming a line every watchdog cycle (60s).
+POLL_RETRY_LOG_INTERVAL = 300
+_poll_state = {"failures": 0, "restarts": 0, "last_ok": None, "last_error": None,
+               "last_success": None, "unavailable_since": None, "last_retry_log": None}
 _poll_restart_lock = None
 
 async def monitor(context: ContextTypes.DEFAULT_TYPE):
