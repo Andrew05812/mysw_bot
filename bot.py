@@ -29,6 +29,7 @@ import network_config
 import network_diagnostics
 import network_ui
 import network_topology
+import network_analytics
 from datetime import datetime, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
@@ -2757,7 +2758,13 @@ def _netc_snapshot():
             snap.get("addr"), snap.get("link")),
         "routes": routes,
         "rules": network_collector.parse_rules(snap.get("rules")),
+        "counters": network_collector.counters_from_snapshot(snap),
     }
+
+
+# Previous counter sample for reset-safe traffic rates (Etap E). Module
+# state only; never fabricated - first view shows "no previous sample".
+_netc_rate_prev = {"ts": None, "counters": None}
 
 
 def _netc_tailscale_safe():
@@ -4400,6 +4407,18 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "cloud":
             ts = await asyncio.to_thread(_netc_tailscale_safe)
             text = network_ui.render_cloud(ts.get("peers") if ts else None)
+        elif action == "net":
+            snap = await asyncio.to_thread(_netc_snapshot)
+            _now = time.time()
+            _counters = snap.get("counters") if snap else None
+            analysis = network_analytics.rates_from(
+                _netc_rate_prev["counters"], _counters,
+                _netc_rate_prev["ts"], _now,
+                snap["interfaces"] if snap else None)
+            if _counters:
+                _netc_rate_prev["ts"] = _now
+                _netc_rate_prev["counters"] = _counters
+            text = network_analytics.render_rates(analysis)
         elif action == "topo":
             snap = await asyncio.to_thread(_netc_snapshot)
             ts = await asyncio.to_thread(_netc_tailscale_safe)
