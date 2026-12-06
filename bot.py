@@ -5237,8 +5237,9 @@ async def netc_alerts_job(context: ContextTypes.DEFAULT_TYPE):
         events = []
         for rid, val in obs.items():
             events.extend(engine.evaluate(rid, val, ts_now))
-        if events:
-            save_json_file(ALERT_STATE_FILE, engine.state)
+        # Persist state on every tick (even with zero events) so the
+        # job liveness is observable via the file mtime. Cheap.
+        save_json_file(ALERT_STATE_FILE, engine.state)
         alerts = [format_alert_event(ev) for ev in events if engine.notify(ev)]
         if not alerts:
             return
