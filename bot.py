@@ -18,6 +18,7 @@ _AUTOHEAL_LOCK = threading.Lock()
 _SCHEDULER_LOCK = threading.RLock()
 import psutil
 import docker
+import metrics_store
 from datetime import datetime, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
@@ -139,6 +140,17 @@ SCHEDULES_FILE = os.path.join(DATA_DIR, "schedules.json")
 AUDIT_LOG_FILE = os.path.join(DATA_DIR, "audit.log")
 PLUGIN_CONFIG_FILE = os.path.join(DATA_DIR, "plugins.json")
 DOCKER_MONITOR_STATE_FILE = os.path.join(DATA_DIR, "docker_monitor_state.json")
+METRICS_DB_FILE = os.path.join(DATA_DIR, "metrics.db")
+_metrics_store = None
+_metrics_prune_counter = {"n": 0}
+
+def get_metrics_store():
+    """Lazy SQLite metrics store (WAL). Path is overridable for tests."""
+    global _metrics_store
+    if _metrics_store is None:
+        ensure_data_dir()
+        _metrics_store = metrics_store.MetricsStore(METRICS_DB_FILE)
+    return _metrics_store
 docker_manual_stops = set()
 docker_unexpected_exits = {}
 docker_event_since = 0
@@ -4516,6 +4528,54 @@ _poll_state = {"failures": 0, "restarts": 0, "last_ok": None, "last_error": None
                "last_success": None, "unavailable_since": None, "last_retry_log": None}
 _poll_restart_lock = None
 
+async def metrics_collect_job(context):
+    """Periodic metrics sampling into metrics.db (mysw_bot 3.6.0).
+
+    Combines host metrics (single SSH call) with the running-container count.
+    Missing sources are stored as NULL (skipped), never as fabricated zeros.
+    """
+    try:
+        m = await asyncio.to_thread(host_collect_system_metrics, 0.5)
+    except Exception:
+        m = None
+    running = None
+    try:
+        if docker_client is not None:
+            def _count():
+                return len(docker_client.containers.list(filters={"status": "running"}))
+            running = await asyncio.to_thread(_count)
+    except Exception:
+        running = None
+    values = {}
+    if isinstance(m, dict) and m.get("ok"):
+        for src, dst in (
+            ("cpu_percent", "cpu_percent"),
+            ("ram_percent", "ram_percent"),
+            ("swap_percent", "swap_percent"),
+            ("temp_c", "temp_c"),
+            ("disk_percent", "disk_percent"),
+            ("rx_speed_bps", "net_rx_bps"),
+            ("tx_speed_bps", "net_tx_bps"),
+        ):
+            v = m.get(src)
+            if v is not None:
+                try:
+                    values[dst] = float(v)
+                except (TypeError, ValueError):
+                    pass
+    if running is not None:
+        values["containers_running"] = float(running)
+    if not values:
+        return
+    store = get_metrics_store()
+    ok = await asyncio.to_thread(store.record, int(time.time()), values)
+    if ok:
+        _metrics_prune_counter["n"] += 1
+        if _metrics_prune_counter["n"] >= 12:  # ~hourly at 300s interval
+            _metrics_prune_counter["n"] = 0
+            await asyncio.to_thread(store.prune)
+
+
 async def monitor(context: ContextTypes.DEFAULT_TYPE):
     global alert_cooldown
     if not ADMIN_ID and not AUTHENTICATED_USERS:
@@ -4714,6 +4774,7 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
     app.job_queue.run_repeating(monitor, interval=120, first=30)
+    app.job_queue.run_repeating(metrics_collect_job, interval=300, first=60)
     app.job_queue.run_repeating(
         poll_watchdog, interval=POLL_WATCH_INTERVAL, first=45
     )
