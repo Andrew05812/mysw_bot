@@ -5200,8 +5200,9 @@ _netc_alert_counters_prev = None
 
 async def netc_alerts_job(context: ContextTypes.DEFAULT_TYPE):
     global _netc_alert_counters_prev
-    if not ADMIN_ID and not AUTHENTICATED_USERS:
-        return
+    # Never return early here: data collection and alert-state
+    # persistence must continue even before recipients exist.
+    # The notification block is a no-op with empty recipients.
     try:
         engine = get_alert_engine()
         cfg = await asyncio.to_thread(network_config.load_network_config, DATA_DIR)
