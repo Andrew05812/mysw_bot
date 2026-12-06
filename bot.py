@@ -19,6 +19,7 @@ _SCHEDULER_LOCK = threading.RLock()
 import psutil
 import docker
 import metrics_store
+import alert_engine
 from datetime import datetime, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
@@ -151,6 +152,46 @@ def get_metrics_store():
         ensure_data_dir()
         _metrics_store = metrics_store.MetricsStore(METRICS_DB_FILE)
     return _metrics_store
+
+ALERT_CONFIG_FILE = os.path.join(DATA_DIR, "alert_config.json")
+ALERT_STATE_FILE = os.path.join(DATA_DIR, "alert_state.json")
+_alert_engine = None
+
+ALERT_RULE_LABELS = {
+    "cpu": "CPU", "ram": "RAM", "temp": "Температура", "disk": "Диск",
+    "internet": "Интернет", "telegram_api": "Telegram API", "docker_api": "Docker API",
+    "backup_staleness": "Бэкапы", "service_down": "Сервис", "container_exit": "Контейнер",
+}
+
+def get_alert_engine():
+    """Lazy Alert Engine; config and state persist in DATA_DIR (JSON, atomic)."""
+    global _alert_engine
+    if _alert_engine is None:
+        ensure_data_dir()
+        cfg = load_json_file(ALERT_CONFIG_FILE, {})
+        st = load_json_file(ALERT_STATE_FILE, {})
+        _alert_engine = alert_engine.AlertEngine(
+            cfg if isinstance(cfg, dict) else {},
+            st if isinstance(st, dict) else {},
+        )
+    return _alert_engine
+
+def reload_alert_config():
+    global _alert_engine
+    _alert_engine = None
+    return get_alert_engine()
+
+def format_alert_event(ev: dict) -> str:
+    label = ALERT_RULE_LABELS.get(ev.get("rule", ""), ev.get("rule", "?"))
+    val = ev.get("value")
+    if ev.get("type") == "alert":
+        sev = "CRITICAL" if int(ev.get("level", 1)) >= 2 else "WARNING"
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            valtxt = str(val)
+        else:
+            valtxt = f"{val:.1f}"
+        return f"🔥 {label}: `{valtxt}` — {sev}"
+    return "✅ {0}: восстановлено".format(label)
 docker_manual_stops = set()
 docker_unexpected_exits = {}
 docker_event_since = 0
@@ -163,6 +204,7 @@ DEFAULT_BACKUP_CONFIG = {
     "backup_root": "/home/adelf/backups",
     "last_file": "",
     "last_status": "",
+    "last_run_ts": 0,
 }
 DEFAULT_AUTOHEAL_CONFIG = {
     "enabled": True,
@@ -1814,6 +1856,7 @@ def _run_backup_now_unlocked(paths: list[str] | None = None, label: str = "manua
     backup_config["last_checksum"] = checksum_path
     backup_config["last_meta"] = meta_path
     backup_config["last_status"] = "ok"
+    backup_config["last_run_ts"] = int(time.time())
     save_json_file(BACKUP_CONFIG_FILE, backup_config)
     return {"ok": True, "archive": archive_path, "checksum": checksum_path, "meta": meta_path, "output": out}
 
@@ -4590,18 +4633,30 @@ async def monitor(context: ContextTypes.DEFAULT_TYPE):
         return False
 
     alerts = []
+    engine = get_alert_engine()
+    ts_now = int(time.time())
+    engine_events = []
+
     metrics = await asyncio.to_thread(host_collect_system_metrics, interval_seconds=1.0)
     if metrics.get("ok"):
-        cpu = float(metrics.get("cpu_percent", 0.0))
-        ram = float(metrics.get("ram_percent", 0.0))
-        disk_pct = float(metrics.get("disk_percent", 0.0))
+        # Threshold rules via alert engine: hysteresis + confirm samples +
+        # cooldown. None values (no data) are skipped, never treated as 0.
+        for rid, key in (("cpu", "cpu_percent"), ("ram", "ram_percent"),
+                         ("temp", "temp_c"), ("disk", "disk_percent")):
+            val = metrics.get(key)
+            engine_events.extend(engine.evaluate(
+                rid, float(val) if isinstance(val, (int, float)) else None, ts_now))
 
-        if cpu > 90 and should_alert('cpu'):
-            alerts.append(f"🔥 CPU: `{cpu:.1f}%`")
-        if ram > 90 and should_alert('ram'):
-            alerts.append(f"🔥 RAM: `{ram:.1f}%`")
-        if disk_pct > 90 and should_alert('disk'):
-            alerts.append(f"🔥 Диск: `{disk_pct:.1f}%`")
+    # Docker API availability.
+    engine_events.extend(engine.evaluate("docker_api", docker_client is not None, ts_now))
+    # Telegram API availability from the poll watchdog probe (real get_me result).
+    engine_events.extend(engine.evaluate(
+        "telegram_api", _poll_state.get("unavailable_since") is None, ts_now))
+    # Backup freshness (only when a backup has actually run at least once).
+    _last_run = int(backup_config.get("last_run_ts") or 0)
+    if _last_run > 0:
+        engine_events.extend(engine.evaluate(
+            "backup_staleness", ts_now - _last_run, ts_now))
 
     if docker_client:
         pending_docker_alerts = []
@@ -4618,9 +4673,11 @@ async def monitor(context: ContextTypes.DEFAULT_TYPE):
                 if item.get("oom_killed"):
                     details += " OOM"
 
+                msg = f"Самостоятельно завершился: {name}{details}"
                 pending_docker_alerts.append(
                     f"💀 Самостоятельно завершился: `{name}`{details}"
                 )
+                engine.log_event("container_exit", 2, name, ts_now, "event", msg)
                 item["notified"] = True
                 state_changed = True
 
@@ -4648,6 +4705,12 @@ async def monitor(context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         if should_alert("sched_err", 60):
             alerts.append(f"❌ scheduler error: `{e}`")
+
+    for ev in engine_events:
+        if engine.notify(ev):
+            alerts.append(format_alert_event(ev))
+    if engine_events:
+        save_json_file(ALERT_STATE_FILE, engine.state)
 
     if alerts:
         recipients = set()
