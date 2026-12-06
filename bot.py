@@ -323,6 +323,12 @@ def append_audit(user_id: int | None, action: str, status: str = "ok", details: 
         "details": redact_sensitive_data(details or "")[:4000],
     }
     try:
+        # Simple size-based rotation: >1 MB -> audit.log.1 (one generation).
+        if os.path.exists(AUDIT_LOG_FILE) and os.path.getsize(AUDIT_LOG_FILE) > 1_000_000:
+            os.replace(AUDIT_LOG_FILE, AUDIT_LOG_FILE + ".1")
+    except Exception:
+        pass
+    try:
         with open(AUDIT_LOG_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:
