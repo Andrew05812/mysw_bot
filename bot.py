@@ -21,6 +21,9 @@ import docker
 import metrics_store
 import alert_engine
 import overview_ui
+import apps_registry
+import menu_ui
+import alerts_ui
 from datetime import datetime, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
@@ -2424,22 +2427,9 @@ async def suspend_handler(update, context):
 
 
 def main_kb():
-    return ReplyKeyboardMarkup([
-        [KeyboardButton("📊 Обзор"), KeyboardButton("📊 Статус"), KeyboardButton("🖥 Система")],
-        [KeyboardButton("📦 Docker"), KeyboardButton("📋 Процессы")],
-        [KeyboardButton("💻 Терминал"), KeyboardButton("🌐 Сеть")],
-        [KeyboardButton("⚙️ Сервисы"), KeyboardButton("🧾 Логи сервисов")],
-        [KeyboardButton("🧯 UFW"), KeyboardButton("🧰 Обновления")],
-        [KeyboardButton("🗄 Бэкапы"), KeyboardButton("🩺 Автопочинка")],
-        [KeyboardButton("⏰ Планировщик"), KeyboardButton("🧩 Плагины")],
-        [KeyboardButton("📁 Файлы"), KeyboardButton("🩻 Диагностика")],
-        [KeyboardButton("📱 Приложения")],
-        [KeyboardButton("🧾 Аудит")],
-        [KeyboardButton("🚀 Обновить бота")],
-        [KeyboardButton("🔄 Перезагрузить"), KeyboardButton("😴 Suspend")],
-        [KeyboardButton("🔐 Выйти из аккаунта")],
-        [KeyboardButton("📖 Помощь")]
-    ], resize_keyboard=True)
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(t) for t in row] for row in menu_ui.main_rows()],
+        resize_keyboard=True)
 
 def terminal_kb():
     return ReplyKeyboardMarkup([
@@ -2582,6 +2572,77 @@ async def overview_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.edit_text(f"❌ Ошибка сбора данных: {e}")
         except Exception:
             pass
+
+
+
+def _apps_status_sync() -> dict:
+    """Live states for registry apps: one batched systemctl call + one docker list."""
+    statuses = {}
+    units = apps_registry.systemd_units()
+    if units:
+        try:
+            out = host_run("systemctl is-active " + " ".join(units) + " 2>/dev/null || true", timeout=15)
+            valid = {"active", "inactive", "failed", "activating", "deactivating", "unknown"}
+            lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip() in valid]
+            for unit, state in zip(units, lines):
+                app = next((a for a in apps_registry.APPS if a["target"] == unit), None)
+                if app:
+                    statuses[app["id"]] = state
+        except Exception:
+            pass
+    exact, prefixes = apps_registry.docker_targets()
+    if (exact or prefixes) and docker_client is not None:
+        try:
+            names = {c.name: c.status for c in docker_client.containers.list(all=True)}
+            for app in apps_registry.APPS:
+                if app["kind"] == "docker":
+                    statuses[app["id"]] = names.get(app["target"])
+                elif app["kind"] == "docker_prefix":
+                    matched = [s for n, s in names.items() if n.startswith(app["target"])]
+                    if matched:
+                        if all(s == "running" for s in matched):
+                            statuses[app["id"]] = "running"
+                        elif any(s == "running" for s in matched):
+                            statuses[app["id"]] = "mixed"
+                        else:
+                            statuses[app["id"]] = "exited"
+        except Exception:
+            pass
+    return statuses
+
+
+async def apps_live_status() -> dict:
+    try:
+        return await asyncio.to_thread(_apps_status_sync)
+    except Exception:
+        return {}
+
+
+def _alerts_view():
+    engine = get_alert_engine()
+    levels = {rid: int((st or {}).get("level", 0) or 0)
+              for rid, st in (engine.state.get("rules") or {}).items()}
+    return engine.rules, bool(engine.config.get("maintenance", False)), levels
+
+
+def _alerts_screen():
+    rules, maint, levels = _alerts_view()
+    text = alerts_ui.render_alerts(rules, ALERT_RULE_LABELS, maint, levels)
+    return text, alerts_ui.alerts_kb_rows(rules, ALERT_RULE_LABELS, maint)
+
+
+def _save_alert_config(cfg: dict) -> None:
+    save_json_file(ALERT_CONFIG_FILE, cfg)
+    reload_alert_config()
+
+
+async def alerts_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not user_is_admin(update.effective_user.id):
+        await update.message.reply_text("\u26d4 \u0414\u043e\u0441\u0442\u0443\u043f \u0437\u0430\u043f\u0440\u0435\u0449\u0435\u043d.")
+        return
+    text, rows = _alerts_screen()
+    await update.message.reply_text(text, parse_mode="Markdown",
+                                    reply_markup=InlineKeyboardMarkup(_ov_buttons(rows)))
 
 
 async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3227,9 +3288,23 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+    if text == menu_ui.BACK_TEXT:
+        await update.message.reply_text("\U0001F3E0 \u0413\u043b\u0430\u0432\u043d\u043e\u0435 \u043c\u0435\u043d\u044e", reply_markup=main_kb())
+        return
+    _section = menu_ui.SECTION_TITLES.get(text)
+    if _section:
+        await update.message.reply_text(
+            menu_ui.SECTIONS[_section]["title"],
+            reply_markup=ReplyKeyboardMarkup(
+                [[KeyboardButton(t) for t in row] for row in menu_ui.section_rows(_section)],
+                resize_keyboard=True),
+        )
+        return
+
     menu = {
         "📊 Статус": status_handler,
         "📊 Обзор": overview_handler,
+        "🚨 Алерты": alerts_handler,
         "🖥 Система": sysinfo_handler,
         "📦 Docker": docker_handler,
         "📋 Процессы": processes_handler,
@@ -3332,20 +3407,16 @@ APPS_REGISTRY = [
 ]
 
 def apps_kb():
-    kb = []
-    for app in APPS_REGISTRY:
-        if app.get("admin") and True:  # admin check happens in handler
-            kb.append([InlineKeyboardButton(f"{app['emoji']} {app['name']}", callback_data=app["callback"])])
-    kb.append([InlineKeyboardButton("\U0001F519 \u041d\u0430\u0437\u0430\u0434", callback_data="apps_back")])
-    return kb
+    return [[InlineKeyboardButton(t, callback_data=d) for t, d in row]
+            for row in apps_registry.apps_kb_rows()]
 
 async def apps_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_is_admin(update.effective_user.id):
         await update.message.reply_text("\u26d4 \u0414\u043e\u0441\u0442\u0443\u043f \u0437\u0430\u043f\u0440\u0435\u0449\u0435\u043d.")
         return
+    statuses = await apps_live_status()
     await update.message.reply_text(
-        "\U0001F4F1 *\u041f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u044f*\n\n"
-        "\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0435:",
+        apps_registry.apps_list_text(statuses),
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(apps_kb()),
     )
@@ -3727,6 +3798,14 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await edit("\U0001F4F1 *\u041f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u044f*\n\n\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0435:", apps_kb())
             elif d == "app_tgvideo":
                 await edit("\U0001F3AC *TG-VIDEO*\n\n\u0423\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435 \u0441\u0435\u0440\u0432\u0438\u0441\u043e\u043c TG-VIDEO: \u0441\u0442\u0430\u0442\u0443\u0441, \u0438\u0441\u0442\u043e\u0447\u043d\u0438\u043a\u0438, \u043a\u0430\u0442\u0435\u0433\u043e\u0440\u0438\u0438, \u0440\u0435\u0437\u0435\u0440\u0432\u043d\u044b\u0435 \u043a\u043e\u043f\u0438\u0438 \u0438 \u0443\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435 \u0441\u043b\u0443\u0436\u0431\u043e\u0439.", tgv_menu_kb())
+            elif d.startswith("appinfo_"):
+                _aid = d[len("appinfo_"):]
+                _app = apps_registry.APP_BY_ID.get(_aid)
+                if not _app:
+                    await edit("\u274c \u041f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0435 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u043e.", apps_kb())
+                else:
+                    _statuses = await apps_live_status()
+                    await edit(apps_registry.app_card_text(_app, _statuses.get(_aid)), apps_kb())
         except Exception as e:
             await edit("\u274c \u041e\u0448\u0438\u0431\u043a\u0430 \u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0439: `" + str(e) + "`")
         return
@@ -4119,6 +4198,48 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _active, _history = [], []
         text = overview_ui.render_incidents(_active, _history, ALERT_RULE_LABELS)
         await edit(text, _ov_buttons(overview_ui.incidents_kb_rows()))
+
+    elif d == "alerts":
+        text, rows = _alerts_screen()
+        await edit(text, _ov_buttons(rows))
+
+    elif d == "alerts_maint":
+        try:
+            cfg = load_json_file(ALERT_CONFIG_FILE, {})
+            if not isinstance(cfg, dict):
+                cfg = {}
+            cfg["maintenance"] = not bool(cfg.get("maintenance", False))
+            _save_alert_config(cfg)
+        except Exception:
+            pass
+        text, rows = _alerts_screen()
+        await edit(text, _ov_buttons(rows))
+
+    elif d.startswith("alerts_rule:"):
+        _rid = d.split(":", 1)[1]
+        try:
+            engine = get_alert_engine()
+            if _rid in engine.rules:
+                _cur = bool(engine.rules[_rid].get("enabled", True))
+                cfg = load_json_file(ALERT_CONFIG_FILE, {})
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                _rules = cfg.get("rules")
+                if not isinstance(_rules, dict):
+                    _rules = {}
+                _ovr = _rules.get(_rid)
+                if _ovr is False:
+                    _ovr = {"enabled": True}
+                elif _ovr is True or not isinstance(_ovr, dict):
+                    _ovr = {}
+                _ovr["enabled"] = not _cur
+                _rules[_rid] = _ovr
+                cfg["rules"] = _rules
+                _save_alert_config(cfg)
+        except Exception:
+            pass
+        text, rows = _alerts_screen()
+        await edit(text, _ov_buttons(rows))
 
     elif d.startswith("hist:"):
         _parts = d.split(":")
