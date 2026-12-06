@@ -40,8 +40,28 @@ DEFAULT_ALERT_CONFIG = {
         "backup_staleness": {"enabled": True, "max_age_sec": 90000, "cooldown_sec": 86400},
         "service_down": {"enabled": True, "confirm": 1, "cooldown_sec": 1800},
         "container_exit": {"enabled": True, "cooldown_sec": 900},
+        # Network rules (3.7.0 section 14). Boolean: True = healthy.
+        "net_internet":  {"enabled": True, "confirm": 2, "cooldown_sec": 1800},
+        "net_dns":       {"enabled": True, "confirm": 2, "cooldown_sec": 1800},
+        "net_gateway":   {"enabled": True, "confirm": 2, "cooldown_sec": 1800},
+        "net_default_route": {"enabled": True, "confirm": 2, "cooldown_sec": 3600},
+        "net_phys_down": {"enabled": True, "confirm": 2, "cooldown_sec": 3600},
+        "net_tailscale": {"enabled": True, "confirm": 2, "cooldown_sec": 1800},
+        "net_cloud_peer": {"enabled": True, "confirm": 2, "cooldown_sec": 3600},
+        # Numeric: value = observation, warn/crit thresholds with hysteresis.
+        "net_probe_failures": {"enabled": True, "warn": 1, "crit": 2,
+                               "recover": 0, "confirm": 2, "cooldown_sec": 1800},
+        "net_iface_errors": {"enabled": True, "warn": 50, "crit": 500,
+                             "recover": 0, "confirm": 2, "cooldown_sec": 3600},
     },
 }
+
+# Rules whose observation is a health boolean (True = healthy, None = UNKNOWN).
+BOOL_HEALTH_RULES = (
+    "internet", "telegram_api", "docker_api", "service_down",
+    "net_internet", "net_dns", "net_gateway", "net_default_route",
+    "net_phys_down", "net_tailscale", "net_cloud_peer",
+)
 
 MAX_INCIDENTS = 200
 
@@ -73,7 +93,9 @@ class AlertEngine:
             return 2
         if value >= rule.get("warn", 101):
             return 1
-        if value < rule.get("recover", -1):
+        # <= so that rules with recover=0 (e.g. net_probe_failures, which
+        # cannot go below 0) can still recover from zero observations.
+        if value <= rule.get("recover", -1):
             return 0
         return None  # hysteresis band: keep current level
 
@@ -92,7 +114,7 @@ class AlertEngine:
                 return []
             max_age = rule.get("max_age_sec", 90000)
             target = 2 if value > max_age else 0
-        elif rid in ("internet", "telegram_api", "docker_api", "service_down", "container_exit"):
+        elif rid in BOOL_HEALTH_RULES or rid == "container_exit":
             if value is None:
                 return []
             if rid == "container_exit":

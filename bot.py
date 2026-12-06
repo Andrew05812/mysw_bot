@@ -30,6 +30,7 @@ import network_diagnostics
 import network_ui
 import network_topology
 import network_analytics
+import network_alerts
 from datetime import datetime, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
@@ -171,6 +172,10 @@ ALERT_RULE_LABELS = {
     "cpu": "CPU", "ram": "RAM", "temp": "Температура", "disk": "Диск",
     "internet": "Интернет", "telegram_api": "Telegram API", "docker_api": "Docker API",
     "backup_staleness": "Бэкапы", "service_down": "Сервис", "container_exit": "Контейнер",
+    "net_internet": "Интернет (пробы)", "net_dns": "DNS", "net_gateway": "Шлюз",
+    "net_default_route": "Default route", "net_phys_down": "Физ. интерфейсы",
+    "net_tailscale": "Tailscale", "net_cloud_peer": "Cloud peer",
+    "net_probe_failures": "Сбой проб", "net_iface_errors": "Ошибки интерфейсов",
 }
 
 def get_alert_engine():
@@ -5185,6 +5190,80 @@ async def monitor(context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
 
+# ---- Network alerts (3.7.0 Etap F, section 14) ---------------------------
+# Feeds network evidence into the EXISTING Alert Engine (same evaluate/notify
+# path and ALERT_STATE_FILE persistence). Read-only checks only; no config or
+# network changes are ever performed here.
+_netc_alert_counters_prev = None
+
+
+async def netc_alerts_job(context: ContextTypes.DEFAULT_TYPE):
+    global _netc_alert_counters_prev
+    if not ADMIN_ID and not AUTHENTICATED_USERS:
+        return
+    try:
+        engine = get_alert_engine()
+        cfg = await asyncio.to_thread(network_config.load_network_config, DATA_DIR)
+        snap, tailscale = await asyncio.gather(
+            asyncio.to_thread(_netc_snapshot),
+            asyncio.to_thread(_netc_tailscale_safe),
+        )
+        try:
+            _rc, _links, servers = await asyncio.to_thread(_netc_dns_info)
+        except Exception:
+            servers = []
+        probes = await asyncio.to_thread(
+            network_diagnostics.run_probes_batch,
+            cfg.get("probe") or {}, servers or None)
+        verdict = None
+        if snap:
+            min_ok = int((cfg.get("connectivity") or {}).get("min_https_ok", 1))
+            verdict = network_diagnostics.evaluate_connectivity(
+                snap["interfaces"], snap["routes"], probes, min_https_ok=min_ok)
+        counters = (snap or {}).get("counters") or None
+        obs = network_alerts.observations(
+            verdict=verdict,
+            probes=[pr.to_dict() for pr in probes],
+            interfaces=(snap or {}).get("interfaces"),
+            routes=(snap or {}).get("routes"),
+            tailscale=tailscale,
+            critical_cfg=cfg.get("critical") or {},
+            counters_prev=_netc_alert_counters_prev,
+            counters_curr=counters)
+        if counters:
+            _netc_alert_counters_prev = counters
+        ts_now = int(time.time())
+        events = []
+        for rid, val in obs.items():
+            events.extend(engine.evaluate(rid, val, ts_now))
+        if events:
+            save_json_file(ALERT_STATE_FILE, engine.state)
+        alerts = [format_alert_event(ev) for ev in events if engine.notify(ev)]
+        if not alerts:
+            return
+        recipients = set()
+        if ADMIN_IDS:
+            recipients.update([uid for uid in ADMIN_IDS if uid in AUTHENTICATED_USERS])
+        recipients.update(AUTHENTICATED_USERS)
+        if not recipients and ADMIN_ID:
+            recipients.add(ADMIN_ID)
+        for rid in recipients:
+            try:
+                await context.bot.send_message(
+                    chat_id=rid,
+                    text="🚨 *ALERT!*\n\n" + "\n".join(alerts),
+                    parse_mode="Markdown",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("🌐 Сеть", callback_data="netc:menu")
+                    ]])
+                )
+            except Exception:
+                pass
+    except Exception as e:
+        # Never let alerting crash the app; next tick retries (every 300s).
+        print(f"[netc_alerts] error: {e}", flush=True)
+
+
 async def post_init(application):
     await application.bot.set_my_commands([
         ("start", "Запустить бота"),
@@ -5293,6 +5372,7 @@ if __name__ == "__main__":
 
     app.job_queue.run_repeating(monitor, interval=120, first=30)
     app.job_queue.run_repeating(metrics_collect_job, interval=300, first=60)
+    app.job_queue.run_repeating(netc_alerts_job, interval=300, first=150)
     app.job_queue.run_repeating(
         poll_watchdog, interval=POLL_WATCH_INTERVAL, first=45
     )
