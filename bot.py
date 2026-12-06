@@ -2349,11 +2349,16 @@ async def files_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # КЛАВИАТУРЫ
 # ═══════════════════════════════════════════════════════════════
 async def suspend_handler(update, context):
-    try:
-        await update.message.reply_text("😴 Сервер уходит в suspend...")
-        await asyncio.to_thread(host_run, "sudo ethtool -s eno1 wol g && sudo systemctl suspend")
-    except Exception as e:
-        await update.message.reply_text(f"❌ Ошибка: {e}")
+    # Симметрично reboot: сначала подтверждение, затем пароль (risk_pending).
+    await update.message.reply_text(
+        "⚠️ *Перевести сервер в suspend?*\n\n"
+        "Все сервисы и контейнеры будут приостановлены до пробуждения (Wake-on-LAN).",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Да!", callback_data="suspend_yes"),
+            InlineKeyboardButton("❌ Нет", callback_data="suspend_no"),
+        ]]),
+    )
 
 
 def main_kb():
@@ -2679,6 +2684,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("🔄 *Перезагружаю...* Бот вернётся через ~30 сек.", parse_mode="Markdown")
             try:
                 await asyncio.to_thread(host_run, "sudo -n reboot", timeout=20)
+            except Exception:
+                pass
+            return
+        if action == "suspend_yes":
+            await update.message.reply_text("😴 *Suspend...* Сервер засыпает.", parse_mode="Markdown")
+            try:
+                await asyncio.to_thread(host_run, "sudo ethtool -s eno1 wol g && sudo systemctl suspend", timeout=20)
             except Exception:
                 pass
             return
@@ -4156,6 +4168,13 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif d == "reboot_no":
         await edit("❌ Перезагрузка отменена.")
+
+    elif d == "suspend_yes":
+        context.user_data["risk_pending"] = {"action": "suspend_yes"}
+        await edit("⚠️ Для подтверждения suspend введите пароль в чат следующим сообщением.")
+
+    elif d == "suspend_no":
+        await edit("❌ Suspend отменён.")
 
     else:
         # Stale or unknown button: never leave the user with a silent tap.
