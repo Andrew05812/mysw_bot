@@ -20,6 +20,7 @@ import psutil
 import docker
 import metrics_store
 import alert_engine
+import overview_ui
 from datetime import datetime, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
@@ -2424,7 +2425,7 @@ async def suspend_handler(update, context):
 
 def main_kb():
     return ReplyKeyboardMarkup([
-        [KeyboardButton("📊 Статус"), KeyboardButton("🖥 Система")],
+        [KeyboardButton("📊 Обзор"), KeyboardButton("📊 Статус"), KeyboardButton("🖥 Система")],
         [KeyboardButton("📦 Docker"), KeyboardButton("📋 Процессы")],
         [KeyboardButton("💻 Терминал"), KeyboardButton("🌐 Сеть")],
         [KeyboardButton("⚙️ Сервисы"), KeyboardButton("🧾 Логи сервисов")],
@@ -2485,6 +2486,103 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown",
         reply_markup=main_kb()
     )
+
+# --- Server Overview (mysw_bot 3.6.0, Etap D) --------------------------------
+
+def _ov_buttons(rows):
+    """Convert [(label, callback_data)] rows into InlineKeyboardButton rows."""
+    return [[InlineKeyboardButton(t, callback_data=d) for t, d in row] for row in rows]
+
+
+async def build_overview_data() -> dict:
+    """Gather overview data in one parallel pass; every source is optional.
+
+    Returns a plain dict consumed by overview_ui.render_overview(). Sources that
+    fail or are unavailable yield None so the screen shows UNKNOWN, never green.
+    """
+    async def _safe(coro_fn):
+        try:
+            return await coro_fn()
+        except Exception:
+            return None
+
+    async def _metrics():
+        return await asyncio.to_thread(host_collect_system_metrics, interval_seconds=1.0)
+
+    async def _docker():
+        def _count():
+            if docker_client is None:
+                return None
+            cs = docker_client.containers.list(all=True)
+            return {"running": sum(1 for c in cs if c.status == "running"), "total": len(cs)}
+        return await asyncio.to_thread(_count)
+
+    async def _tgv():
+        return await asyncio.to_thread(tgv_query_health)
+
+    async def _heartbeat():
+        try:
+            with open(HEARTBEAT_FILE, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            return None
+
+    metrics, docker, tgv, hb = await asyncio.gather(
+        _safe(_metrics), _safe(_docker), _safe(_tgv), _safe(_heartbeat))
+
+    backup_age = None
+    try:
+        _last = int(backup_config.get("last_run_ts") or 0)
+        if _last > 0:
+            backup_age = int(time.time()) - _last
+    except Exception:
+        pass
+
+    try:
+        incidents = get_alert_engine().active_incidents()
+    except Exception:
+        incidents = []
+
+    polling_ok = None
+    polling_error = None
+    if _poll_state.get("unavailable_since") is None:
+        polling_ok = True
+    else:
+        polling_ok = False
+        us = _poll_state.get("unavailable_since")
+        polling_error = ("с " + time.strftime("%H:%M", time.localtime(us))) if us else ""
+        err = str(_poll_state.get("last_error") or "").strip()
+        polling_error = (polling_error + " " + err).strip()
+
+    return {
+        "metrics": metrics if metrics and metrics.get("ok") else None,
+        "docker": docker,
+        "tgv": tgv,
+        "backup_age_sec": backup_age,
+        "polling_ok": polling_ok,
+        "polling_error": polling_error,
+        "incidents": incidents,
+        "incident_labels": dict(ALERT_RULE_LABELS),
+    }
+
+
+async def overview_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not user_is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ Доступ запрещен.")
+        return
+    msg = await update.message.reply_text("⏳ Собираю данные сервера...")
+    try:
+        data = await build_overview_data()
+        text, _overall = overview_ui.render_overview(data)
+        await msg.edit_text(
+            fit_message(text), parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(_ov_buttons(overview_ui.overview_kb_rows())))
+    except Exception as e:
+        try:
+            await msg.edit_text(f"❌ Ошибка сбора данных: {e}")
+        except Exception:
+            pass
+
 
 async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_is_admin(update.effective_user.id):
@@ -3131,6 +3229,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     menu = {
         "📊 Статус": status_handler,
+        "📊 Обзор": overview_handler,
         "🖥 Система": sysinfo_handler,
         "📦 Docker": docker_handler,
         "📋 Процессы": processes_handler,
@@ -4002,6 +4101,42 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("🔄 Обновить", callback_data="status"),
             InlineKeyboardButton("📋 Процессы", callback_data="processes")
         ]])
+
+    elif d == "overview":
+        data = await build_overview_data()
+        text, _overall = overview_ui.render_overview(data)
+        await edit(text, _ov_buttons(overview_ui.overview_kb_rows()))
+
+    elif d == "ov_menu":
+        await q.message.reply_text("🏠 Главное меню", reply_markup=main_kb())
+
+    elif d == "incidents":
+        try:
+            _engine = get_alert_engine()
+            _active = _engine.active_incidents()
+            _history = _engine.incidents(limit=30)
+        except Exception:
+            _active, _history = [], []
+        text = overview_ui.render_incidents(_active, _history, ALERT_RULE_LABELS)
+        await edit(text, _ov_buttons(overview_ui.incidents_kb_rows()))
+
+    elif d.startswith("hist:"):
+        _parts = d.split(":")
+        if len(_parts) == 3 and _parts[1] in overview_ui.METRIC_LABELS and _parts[2] in overview_ui.SPANS:
+            _metric, _span = _parts[1], _parts[2]
+            _ts_to = int(time.time())
+            _ts_from = _ts_to - overview_ui.SPANS[_span]
+            try:
+                _store = get_metrics_store()
+                _points = await asyncio.to_thread(_store.series, _metric, _ts_from, _ts_to)
+                _stats = await asyncio.to_thread(_store.stats, _metric, _ts_from, _ts_to)
+                _outages = await asyncio.to_thread(_store.outages, _ts_from, _ts_to)
+            except Exception:
+                _points, _stats, _outages = [], None, []
+            text = overview_ui.render_history(_metric, _span, _points, _stats, _outages)
+            await edit(text, _ov_buttons(overview_ui.history_kb_rows(_metric, _span)))
+        else:
+            await edit("Неизвестный экран истории.", _ov_buttons([("◀️ Обзор", "overview")]))
 
     elif d == "sysinfo":
         info = await asyncio.to_thread(host_collect_sysinfo)
