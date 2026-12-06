@@ -24,6 +24,10 @@ import overview_ui
 import apps_registry
 import menu_ui
 import alerts_ui
+import network_collector
+import network_config
+import network_diagnostics
+import network_ui
 from datetime import datetime, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
@@ -2736,6 +2740,100 @@ async def network_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         InlineKeyboardButton("🔄 Обновить", callback_data="network")
     ]]))
 
+# ═══════════════════════════════════════════════════════════════
+# NETWORK CENTER (3.7.0) — read-only диагностика сети
+# ═══════════════════════════════════════════════════════════════
+
+def _netc_snapshot():
+    """One-shot host snapshot -> parsed interfaces/routes/rules, or None."""
+    snap = host_run_json(network_collector.SNAPSHOT_SCRIPT, timeout=30)
+    if not isinstance(snap, dict) or snap.get("addr") is None:
+        return None
+    routes = network_collector.parse_routes(
+        (snap.get("route4") or []) + (snap.get("route6") or []))
+    return {
+        "interfaces": network_collector.parse_interfaces(
+            snap.get("addr"), snap.get("link")),
+        "routes": routes,
+        "rules": network_collector.parse_rules(snap.get("rules")),
+    }
+
+
+def _netc_tailscale_safe():
+    """`tailscale status --json` -> whitelist of display-safe fields only.
+
+    Private keys/UUIDs are never read out of the raw payload (§8, §20).
+    """
+    raw = host_run_json("tailscale status --peers=true --json", timeout=20)
+    if not isinstance(raw, dict) or not isinstance(raw.get("Self"), dict):
+        return None
+    s = raw.get("Self") or {}
+    out = {"self": {
+        "hostname": s.get("HostName"), "os": s.get("OS"),
+        "backend": s.get("BackendState"),
+        "ips": [str(x) for x in (s.get("TailscaleIPs") or [])][:2],
+    }}
+    peers = []
+    for p in (raw.get("Peer") or {}).values():
+        if not isinstance(p, dict):
+            continue
+        peers.append({
+            "name": p.get("HostName"), "os": p.get("OS"),
+            "online": bool(p.get("Online")), "relay": p.get("Relay"),
+            "exit_node": bool(p.get("ExitNode")),
+        })
+    out["peers"] = peers[:20]
+    return out
+
+
+def _netc_dns_info():
+    """resolv.conf + resolvectl parsed; returns (rc, link_dns, servers[:3])."""
+    conf = host_run("cat /etc/resolv.conf", timeout=10) or ""
+    rc = network_collector.parse_resolv_conf(conf)
+    rl = host_run("resolvectl status 2>/dev/null | head -80", timeout=15) or ""
+    links = network_collector.parse_resolvectl_dns(rl)
+    servers = []
+    for entry in links:
+        for s in entry.get("dns_servers") or []:
+            if s not in servers:
+                servers.append(s)
+    return rc, links, servers[:3]
+
+
+def _netc_docker_networks():
+    raw = host_run(
+        "docker network ls --format '{{.Name}} {{.Driver}}' 2>/dev/null | head -25",
+        timeout=20) or ""
+    nets = []
+    for line in raw.strip().splitlines():
+        parts = line.split()
+        if parts:
+            nets.append({"name": parts[0],
+                         "driver": parts[1] if len(parts) > 1 else "?"})
+    return nets or None
+
+
+def _netc_kb():
+    """Network Center inline keyboard from (text, data) tuples."""
+    return [[InlineKeyboardButton(label, callback_data=data)
+             for label, data in row]
+            for row in network_ui.netc_kb_rows()]
+
+
+async def netcenter_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not user_is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ Доступ запрещен.")
+        return
+    snap = await asyncio.to_thread(_netc_snapshot)
+    if snap:
+        text = network_ui.render_menu(snap["interfaces"], snap["routes"])
+    else:
+        text = network_ui.render_menu(None, None)
+    await update.message.reply_text(
+        text, parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(_netc_kb()))
+
+
 async def services_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ Доступ запрещен.")
@@ -4241,6 +4339,76 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text, rows = _alerts_screen()
         await edit(text, _ov_buttons(rows))
 
+    elif d.startswith("netc:"):
+        # Network Center (3.7.0): только чтение, тяжёлые пробы — по команде.
+        action = d[5:] or "menu"
+        kb = _netc_kb()
+        cfg = await asyncio.to_thread(network_config.load_network_config, DATA_DIR)
+        probe_cfg = cfg.get("probe") or {}
+        if action == "check":
+            snap = await asyncio.to_thread(_netc_snapshot)
+            try:
+                _rc, _links, servers = await asyncio.to_thread(_netc_dns_info)
+            except Exception:
+                servers = []
+            probes = await asyncio.to_thread(
+                network_diagnostics.run_probes_batch, probe_cfg, servers or None)
+            dicts = [p.to_dict() for p in probes]
+            if snap:
+                min_ok = int((cfg.get("connectivity") or {}).get("min_https_ok", 1))
+                verdict = network_diagnostics.evaluate_connectivity(
+                    snap["interfaces"], snap["routes"], probes, min_https_ok=min_ok)
+                text = network_ui.render_connectivity(
+                    verdict.get("state"), verdict.get("detail"), dicts)
+            else:
+                text = network_ui.render_connectivity("UNKNOWN", None, dicts)
+        elif action == "iface":
+            snap = await asyncio.to_thread(_netc_snapshot)
+            ui_cfg = cfg.get("ui") or {}
+            text = network_ui.render_interfaces(
+                snap["interfaces"] if snap else None,
+                show_down_optional=bool(ui_cfg.get("show_down_optional", True)),
+                max_rows=int(ui_cfg.get("max_route_rows", 30)))
+        elif action == "routes":
+            snap = await asyncio.to_thread(_netc_snapshot)
+            text = network_ui.render_routing(
+                snap["routes"] if snap else None,
+                max_rows=int((cfg.get("ui") or {}).get("max_route_rows", 30)),
+                rules=snap["rules"] if snap else None)
+        elif action == "dns":
+            try:
+                _rc, _links, servers = await asyncio.to_thread(_netc_dns_info)
+            except Exception:
+                _rc, _links, servers = {}, [], []
+            dns_only = {"dns_domains": probe_cfg.get("dns_domains", []),
+                        "timeout_sec": probe_cfg.get("timeout_sec", 5.0)}
+            probes = await asyncio.to_thread(
+                network_diagnostics.run_probes_batch, dns_only, servers or None)
+            text = network_ui.render_dns(
+                nameservers=_rc.get("nameservers"), link_dns=_links,
+                probes=[p.to_dict() for p in probes])
+        elif action == "ts":
+            ts = await asyncio.to_thread(_netc_tailscale_safe)
+            text = network_ui.render_tailscale(ts)
+        elif action == "vpn":
+            snap = await asyncio.to_thread(_netc_snapshot)
+            ts = await asyncio.to_thread(_netc_tailscale_safe)
+            text = network_ui.render_vpn(
+                snap["interfaces"] if snap else None,
+                ts.get("self") if ts else None)
+        elif action == "cloud":
+            ts = await asyncio.to_thread(_netc_tailscale_safe)
+            text = network_ui.render_cloud(ts.get("peers") if ts else None)
+        elif action == "dnet":
+            nets = await asyncio.to_thread(_netc_docker_networks)
+            text = network_ui.render_docker_networks(nets)
+        else:
+            snap = await asyncio.to_thread(_netc_snapshot)
+            text = network_ui.render_menu(
+                snap["interfaces"] if snap else None,
+                snap["routes"] if snap else None)
+        await edit(text, kb)
+
     elif d.startswith("hist:"):
         _parts = d.split(":")
         if len(_parts) == 3 and _parts[1] in overview_ui.METRIC_LABELS and _parts[2] in overview_ui.SPANS:
@@ -4995,6 +5163,7 @@ async def post_init(application):
         ("docker", "Docker контейнеры"),
         ("processes", "Топ процессов"),
         ("network", "Сеть"),
+        ("netcenter", "Network Center"),
         ("services", "Сервисы"),
         ("journal", "Логи systemd сервисов"),
         ("ufw", "Статус UFW"),
@@ -5074,6 +5243,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("docker", docker_handler))
     app.add_handler(CommandHandler("processes", processes_handler))
     app.add_handler(CommandHandler("network", network_handler))
+    app.add_handler(CommandHandler("netcenter", netcenter_handler))
     app.add_handler(CommandHandler("services", services_handler))
     app.add_handler(CommandHandler("journal", systemd_logs_menu_handler))
     app.add_handler(CommandHandler("ufw", ufw_handler))
