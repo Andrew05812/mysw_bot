@@ -3421,6 +3421,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📋 Процессы": processes_handler,
         "💻 Терминал": terminal_handler,
         "🌐 Сеть": network_handler,
+        "🌐 Net Center": netcenter_handler,
         "⚙️ Сервисы": services_handler,
         "🧾 Логи сервисов": systemd_logs_menu_handler,
         "🧯 UFW": ufw_handler,
