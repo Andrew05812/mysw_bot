@@ -28,6 +28,7 @@ import network_collector
 import network_config
 import network_diagnostics
 import network_ui
+import network_topology
 from datetime import datetime, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
@@ -4399,6 +4400,15 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "cloud":
             ts = await asyncio.to_thread(_netc_tailscale_safe)
             text = network_ui.render_cloud(ts.get("peers") if ts else None)
+        elif action == "topo":
+            snap = await asyncio.to_thread(_netc_snapshot)
+            ts = await asyncio.to_thread(_netc_tailscale_safe)
+            topo = network_topology.build_topology(
+                snap["interfaces"] if snap else None,
+                snap["routes"] if snap else None,
+                ts.get("self") if ts else None,
+                ts.get("peers") if ts else None)
+            text = network_topology.render_topology(topo)
         elif action == "dnet":
             nets = await asyncio.to_thread(_netc_docker_networks)
             text = network_ui.render_docker_networks(nets)

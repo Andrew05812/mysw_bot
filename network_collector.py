@@ -92,10 +92,16 @@ def parse_interfaces(addr: Any, link: Any = None) -> List[Dict[str, Any]]:
     for l in link or []:
         if not isinstance(l, dict):
             continue
-        flags = set(l.get("flags") or [])
+        # `ip -j link` gives bare flags (["UP","LOWER_UP"]); older text output
+        # leaks "<LOOPBACK,UP,LOWER_UP>" tokens. Normalize both forms.
+        flags: set = set()
+        for f in l.get("flags") or []:
+            for tok in str(f).strip("<> ").split(","):
+                if tok:
+                    flags.add(tok.strip().upper())
         links[l.get("ifname", "")] = {
-            "up": "<UP" in flags if flags else None,
-            "lower_up": "<LOWER_UP" in flags if flags else None,
+            "up": "UP" in flags if flags else None,
+            "lower_up": "LOWER_UP" in flags if flags else None,
             "operstate": l.get("operstate", "UNKNOWN"),
             "mtu": l.get("mtu"),
         }

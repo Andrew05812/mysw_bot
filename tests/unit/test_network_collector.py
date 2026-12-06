@@ -61,6 +61,27 @@ def test_parse_interfaces_merges_link_and_addr():
     assert ifaces["wlp3s0"]["is_virtual"] is False
 
 
+def test_parse_interfaces_real_ip_j_flag_format():
+    # Regression: real `ip -j link` emits bare flags, no "<" prefix.
+    link = [
+        {"ifname": "eno1", "flags": ["BROADCAST", "UP", "LOWER_UP"],
+         "operstate": "UP", "mtu": 1500},
+        {"ifname": "wlp3s0", "flags": ["BROADCAST", "UP"],
+         "operstate": "DORMANT", "mtu": 1500},
+        {"ifname": "eno2", "flags": [], "operstate": "DOWN", "mtu": 1500},
+    ]
+    addr = [{"ifname": n, "mtu": 1500, "addr_info": []}
+            for n in ("eno1", "wlp3s0", "eno2")]
+    ifaces = {i["name"]: i for i in nc.parse_interfaces(addr, link)}
+    assert ifaces["eno1"]["up"] is True
+    assert ifaces["eno1"]["lower_up"] is True
+    assert ifaces["wlp3s0"]["up"] is True
+    assert ifaces["wlp3s0"]["lower_up"] is False
+    # Empty flags -> unknown, never a fake DOWN.
+    assert ifaces["eno2"]["up"] is None
+    assert ifaces["eno2"]["lower_up"] is None
+
+
 def test_parse_interfaces_unknown_state_is_none():
     ifaces = nc.parse_interfaces(ADDR_FIXTURE)  # no link data
     eno = [i for i in ifaces if i["name"] == "eno1"][0]

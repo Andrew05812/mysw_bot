@@ -406,5 +406,6 @@ def netc_kb_rows() -> List[List[Any]]:
         [("🔌 Интерфейсы", "netc:iface"), ("🧭 Маршруты", "netc:routes")],
         [("🌐 DNS", "netc:dns"), ("🔐 Tailscale", "netc:ts")],
         [("🛰 VPN", "netc:vpn"), ("☁️ Cloud.ru", "netc:cloud")],
-        [("🐳 Docker сети", "netc:dnet"), ("◀️ Меню", "netc:menu")],
+        [("🐳 Docker сети", "netc:dnet"), ("🗺 Топология", "netc:topo")],
+        [("◀️ Меню", "netc:menu")],
     ]
