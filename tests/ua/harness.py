@@ -67,6 +67,10 @@ bot.DOCKER_MONITOR_STATE_FILE = os.path.join(TMP, "docker_monitor_state.json")
 
 USER_ID = 1001
 ADMIN_IDS = {USER_ID}
+# 3.7.1: bot may already be imported by the root conftest with an empty
+# ADMIN_IDS; apply the harness allowlist so scenario tests exercise the
+# production-like trusted-admin path instead of the removed legacy fallback.
+bot.ADMIN_IDS = set(ADMIN_IDS)
 
 
 

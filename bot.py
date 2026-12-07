@@ -103,8 +103,11 @@ _AUTH_BLOCK_UNTIL = {}
 _AUTH_SESSIONS = {}
 
 
-# Legacy policy: empty ADMIN_IDS => any authenticated user is admin (default on).
-ALLOW_ANY_AUTHENTICATED_ADMIN = os.getenv("ALLOW_ANY_AUTHENTICATED_ADMIN", "1").strip().lower() not in ("0", "false", "no", "off")
+# Legacy policy: empty ADMIN_IDS => any authenticated user is admin.
+# Spec 3.7.1 §3.2: the lenient fallback must NEVER activate silently.
+# Default is OFF; it exists only as an explicit opt-in for single-user dev
+# setups. Production must set ADMIN_IDS=<owner id> and leave this unset/0.
+ALLOW_ANY_AUTHENTICATED_ADMIN = os.getenv("ALLOW_ANY_AUTHENTICATED_ADMIN", "0").strip().lower() not in ("0", "false", "no", "off")
 
 def user_is_admin(user_id):
     if user_id is None:
@@ -120,6 +123,44 @@ def user_is_admin(user_id):
     if ADMIN_IDS:
         return user_id in ADMIN_IDS
     return ALLOW_ANY_AUTHENTICATED_ADMIN
+
+
+def alert_recipients():
+    """Trusted alert recipients: the explicit ADMIN_IDS allowlist, nothing else.
+
+    Spec 3.7.1 §3: AUTHENTICATED_USERS is a shared-password session set and
+    must NEVER receive admin notifications automatically; ADMIN_ID is only a
+    compatibility alias for the first ADMIN_IDS entry, never a fallback
+    recipient. Empty ADMIN_IDS => empty recipient list => alerts are still
+    computed and persisted, delivery is safely skipped.
+    """
+    return set(ADMIN_IDS)
+
+
+async def send_alerts(context, alerts, callback_data="status"):
+    """Deliver alerts to each recipient independently. Returns (sent, failed).
+
+    A failing recipient never blocks the others (§6 item 10). Exception text
+    and recipient IDs are never logged (§3.1.10).
+    """
+    recipients = sorted(alert_recipients())
+    sent = failed = 0
+    text = "🚨 *ALERT!*\n\n" + "\n".join(alerts)
+    for rid in recipients:
+        try:
+            await context.bot.send_message(
+                chat_id=rid, text=text, parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("📊 Статус" if callback_data == "status"
+                                         else "🌐 Сеть", callback_data=callback_data)
+                ]]))
+            sent += 1
+        except Exception as e:
+            failed += 1
+            print(f"[alerts] delivery failed: {type(e).__name__} "
+                  f"({sent}/{len(recipients)} sent)", flush=True)
+    return sent, failed
+
 
 SERVICES = ["docker", "cloudflared", "xray", "noip2", "fail2ban", "tor@default", "ssh", "ufw"]
 
@@ -2455,17 +2496,21 @@ def terminal_kb():
 # ═══════════════════════════════════════════════════════════════
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global ADMIN_ID
+    # Spec 3.7.1 §3: /start NEVER grants admin privileges. Admin membership
+    # comes only from the trusted ADMIN_IDS env allowlist, and a shared
+    # password outside ADMIN_IDS never yields admin (user_is_admin enforces
+    # the allowlist regardless of authentication state).
     uid = update.effective_user.id
-    # Если задано ADMIN_IDS — доступ только для них.
     if ADMIN_IDS:
         if uid not in ADMIN_IDS:
             await update.message.reply_text("⛔ Доступ запрещен.")
             return
-        ADMIN_IDS.add(uid)
-    elif ADMIN_ID is None:
-        # Первый вошедший без ADMIN_IDS будет получателем алертов по умолчанию.
-        ADMIN_ID = uid
+    elif not ALLOW_ANY_AUTHENTICATED_ADMIN:
+        # Fail closed: no allowlist and no explicit opt-in => nobody gets in,
+        # and nothing is ever assigned dynamically. Owner must set ADMIN_IDS.
+        await update.message.reply_text(
+            "⚠️ Бот не настроен: владелец должен задать ADMIN_IDS в конфигурации.")
+        return
 
     # Требуем пароль на вход для каждой новой сессии.
     if uid not in AUTHENTICATED_USERS:
@@ -5080,8 +5125,9 @@ async def metrics_collect_job(context):
 
 async def monitor(context: ContextTypes.DEFAULT_TYPE):
     global alert_cooldown
-    if not ADMIN_ID and not AUTHENTICATED_USERS:
-        return
+    # Spec 3.7.1 §3: no early return based on ADMIN_ID/AUTHENTICATED_USERS.
+    # Collection and alert-state persistence always run; delivery is skipped
+    # when the ADMIN_IDS allowlist is empty.
     now = datetime.now()
 
     def should_alert(key, minutes=30):
@@ -5172,24 +5218,10 @@ async def monitor(context: ContextTypes.DEFAULT_TYPE):
         save_json_file(ALERT_STATE_FILE, engine.state)
 
     if alerts:
-        recipients = set()
-        if ADMIN_IDS:
-            recipients.update([uid for uid in ADMIN_IDS if uid in AUTHENTICATED_USERS])
-        recipients.update(AUTHENTICATED_USERS)
-        if not recipients and ADMIN_ID:
-            recipients.add(ADMIN_ID)
-        for rid in recipients:
-            try:
-                await context.bot.send_message(
-                    chat_id=rid,
-                    text="🚨 *ALERT!*\n\n" + "\n".join(alerts),
-                    parse_mode="Markdown",
-                    reply_markup=InlineKeyboardMarkup([[
-                        InlineKeyboardButton("📊 Статус", callback_data="status")
-                    ]])
-                )
-            except Exception:
-                pass
+        # Spec 3.7.1 §3: delivery targets are the explicit ADMIN_IDS
+        # allowlist only; empty ADMIN_IDS => computed alerts are persisted
+        # (engine state) and delivery is safely skipped.
+        await send_alerts(context, alerts, callback_data="status")
 
 # ---- Network alerts (3.7.0 Etap F, section 14) ---------------------------
 # Feeds network evidence into the EXISTING Alert Engine (same evaluate/notify
@@ -5244,24 +5276,8 @@ async def netc_alerts_job(context: ContextTypes.DEFAULT_TYPE):
         alerts = [format_alert_event(ev) for ev in events if engine.notify(ev)]
         if not alerts:
             return
-        recipients = set()
-        if ADMIN_IDS:
-            recipients.update([uid for uid in ADMIN_IDS if uid in AUTHENTICATED_USERS])
-        recipients.update(AUTHENTICATED_USERS)
-        if not recipients and ADMIN_ID:
-            recipients.add(ADMIN_ID)
-        for rid in recipients:
-            try:
-                await context.bot.send_message(
-                    chat_id=rid,
-                    text="🚨 *ALERT!*\n\n" + "\n".join(alerts),
-                    parse_mode="Markdown",
-                    reply_markup=InlineKeyboardMarkup([[
-                        InlineKeyboardButton("🌐 Сеть", callback_data="netc:menu")
-                    ]])
-                )
-            except Exception:
-                pass
+        # Spec 3.7.1 §3: ADMIN_IDS allowlist only, per-recipient isolation.
+        await send_alerts(context, alerts, callback_data="netc:menu")
     except Exception as e:
         # Never let alerting crash the app; next tick retries (every 300s).
         print(f"[netc_alerts] error: {e}", flush=True)

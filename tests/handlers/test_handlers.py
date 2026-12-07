@@ -110,7 +110,7 @@ def test_tgvideo_handler_denies_non_admin(monkeypatch):
 
 
 def test_tgvideo_handler_allows_admin(monkeypatch):
-    _iso(monkeypatch, auth={120})
+    _iso(monkeypatch, auth={120}, admin={120})
     ctx = StubContext()
     run(bot.tgvideo_handler(StubUpdate(120), ctx))
     assert len(ctx.bot.sent) == 1
@@ -132,7 +132,7 @@ def test_run_shell_denies_non_admin(monkeypatch):
 
 
 def test_run_shell_executes_for_admin(monkeypatch):
-    _iso(monkeypatch, auth={1})
+    _iso(monkeypatch, auth={1}, admin={1})
     called = []
     monkeypatch.setattr(bot, "run_shell_command", lambda c, timeout=30: (called.append(c) or ("OK", "out")))
     ctx = StubContext()
@@ -142,7 +142,7 @@ def test_run_shell_executes_for_admin(monkeypatch):
 
 
 def test_run_shell_routes_dangerous_to_confirmation(monkeypatch):
-    _iso(monkeypatch, auth={1})
+    _iso(monkeypatch, auth={1}, admin={1})
     called = []
     monkeypatch.setattr(bot, "run_shell_command", lambda *a, **k: (called.append(1) or ("OK", "x")))
     ctx = StubContext()

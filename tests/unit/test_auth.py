@@ -16,11 +16,25 @@ def test_unauthenticated_user_not_admin(monkeypatch):
     monkeypatch.setattr(bot, "AUTHENTICATED_USERS", {1, 2})
     assert bot.user_is_admin(99) is False
 
-def test_admin_ids_empty_allows_authenticated(monkeypatch):
+def test_admin_ids_empty_denies_without_opt_in(monkeypatch):
+    """3.7.1 §3.2: empty ADMIN_IDS must NOT silently grant admin."""
     monkeypatch.setattr(bot, "AUTHENTICATED_USERS", {1, 2})
     monkeypatch.setattr(bot, "ADMIN_IDS", set())
+    monkeypatch.setattr(bot, "ALLOW_ANY_AUTHENTICATED_ADMIN", False)
+    assert bot.user_is_admin(1) is False
+    assert bot.user_is_admin(2) is False
+
+def test_admin_ids_empty_legacy_opt_in(monkeypatch):
+    """Explicit ALLOW_ANY opt-in (dev setups) still works."""
+    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", {1, 2})
+    monkeypatch.setattr(bot, "ADMIN_IDS", set())
+    monkeypatch.setattr(bot, "ALLOW_ANY_AUTHENTICATED_ADMIN", True)
     assert bot.user_is_admin(1) is True
     assert bot.user_is_admin(2) is True
+
+def test_allow_any_default_is_off():
+    """3.7.1 §3.2: the module default must be OFF (fail closed)."""
+    assert bot.ALLOW_ANY_AUTHENTICATED_ADMIN is False
 
 def test_admin_ids_restrict_to_list(monkeypatch):
     monkeypatch.setattr(bot, "AUTHENTICATED_USERS", {1, 2, 3})
@@ -55,7 +69,7 @@ def test_session_valid(monkeypatch):
     import time as _t
     bot.AUTHENTICATED_USERS.add(2)
     bot._AUTH_SESSIONS[2] = _t.monotonic() + 3600
-    monkeypatch.setattr(bot, "ADMIN_IDS", set())
+    monkeypatch.setattr(bot, "ADMIN_IDS", {2})
     assert bot.user_is_admin(2) is True
 
 
