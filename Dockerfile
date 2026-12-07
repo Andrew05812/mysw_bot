@@ -8,7 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN python3 -m pip install --no-cache-dir -r requirements.txt
 
-COPY *.py ./
+# --chmod=644: checkout on the server runs under UMask=0077 (mybot-deploy.service);
+# without this, COPY would bake unreadable 600/root files into the image.
+COPY --chmod=644 *.py ./
 
 
 CMD ["python3", "bot.py"]
