@@ -19,11 +19,13 @@ _SCHEDULER_LOCK = threading.RLock()
 import psutil
 import docker
 import metrics_store
+import security_store
 import alert_engine
 import overview_ui
 import apps_registry
 import menu_ui
 import alerts_ui
+import security_ui
 import network_collector
 import network_config
 import network_diagnostics
@@ -78,9 +80,11 @@ TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 if not TOKEN:
     raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured")
 PROXY_URL = os.getenv("PROXY_URL", None)
+# Spec 3.8.0 §3/§18: the bot MUST run without BOT_ACCESS_PASSWORD. The env
+# value is used only as a one-time bootstrap/migration seed (break-glass) via
+# get_security_store(); a missing env password never crashes the import
+# (mybot-deploy pre-flight imports bot.py).
 ACCESS_PASSWORD = os.environ.get("BOT_ACCESS_PASSWORD", "").strip()
-if not ACCESS_PASSWORD:
-    raise RuntimeError("BOT_ACCESS_PASSWORD is not configured")
 ADMIN_ID = None
 ADMIN_IDS = set()
 _raw_admin_ids = os.getenv("ADMIN_IDS", "").strip()
@@ -93,73 +97,207 @@ if ADMIN_IDS and ADMIN_ID is None:
     # Для мониторинга и “одного” получателя алертов берём первый admin из списка.
     ADMIN_ID = next(iter(ADMIN_IDS))
 
-AUTHENTICATED_USERS = set()
+# ═══ Spec 3.8.0 §3/§4: persistent password authentication ═══
+# Any Telegram account may reach /start and request the access password.
+# Admin privileges are granted ONLY after a successful password check and
+# live in a durable session in the security store. ADMIN_IDS is optional
+# metadata (legacy alert allowlist) and never gates /start.
 
-AUTH_MAX_ATTEMPTS = 5
+AUTH_MAX_ATTEMPTS = 5   # legacy default; effective limits come from settings
 AUTH_BLOCK_SECONDS = 900
 AUTH_SESSION_TTL_SECONDS = int(os.getenv("AUTH_SESSION_TTL_SECONDS", "28800"))
-_AUTH_ATTEMPTS = {}
-_AUTH_BLOCK_UNTIL = {}
-_AUTH_SESSIONS = {}
+
+# In-memory TTL state for password challenges (§6 item 7): uid -> monotonic
+# deadline. Deliberately ephemeral: restarting the bot only ends unfinished
+# login dialogs; account blocks and sessions persist in the store.
+_AUTH_CHALLENGES = {}
+
+# Bounded update dedup (§6 item 8): processed update ids, insertion-ordered,
+# evicted oldest-first at the cap.
+_SEEN_UPDATES = {}
+_SEEN_UPDATES_MAX = 4096
+
+# Per-user sliding-window rate limit for commands/callbacks (§6 item 9).
+# Generous bounds: protection against floods, not against real users.
+_RATE_HITS = {}
+_RATE_MAX = 30
+_RATE_WINDOW = 10.0
 
 
-# Legacy policy: empty ADMIN_IDS => any authenticated user is admin.
-# Spec 3.7.1 §3.2: the lenient fallback must NEVER activate silently.
-# Default is OFF; it exists only as an explicit opt-in for single-user dev
-# setups. Production must set ADMIN_IDS=<owner id> and leave this unset/0.
-ALLOW_ANY_AUTHENTICATED_ADMIN = os.getenv("ALLOW_ANY_AUTHENTICATED_ADMIN", "0").strip().lower() not in ("0", "false", "no", "off")
+def _seen_update(update_id):
+    """True if this update was already processed (dedup); records new ids."""
+    if update_id is None:
+        return False
+    if update_id in _SEEN_UPDATES:
+        return True
+    _SEEN_UPDATES[update_id] = True
+    while len(_SEEN_UPDATES) > _SEEN_UPDATES_MAX:
+        _SEEN_UPDATES.pop(next(iter(_SEEN_UPDATES)))
+    return False
+
+
+def _rate_ok(user_id):
+    """Sliding-window per-user limit; fail-open on errors."""
+    if user_id is None:
+        return True
+    now = time.monotonic()
+    try:
+        hits = [t for t in _RATE_HITS.get(user_id, ()) if now - t < _RATE_WINDOW]
+        if len(hits) >= _RATE_MAX:
+            _RATE_HITS[user_id] = hits
+            return False
+        hits.append(now)
+        _RATE_HITS[user_id] = hits
+        return True
+    except Exception:
+        return True
+
 
 def user_is_admin(user_id):
+    """Admin access = a successful password check with a live durable session.
+
+    Spec 3.8.0 §3: ADMIN_IDS does NOT gate access and AUTHENTICATED_USERS no
+    longer exists; session state lives in the security store and survives
+    restarts. Fail-closed on any store error — no legacy in-memory fallback.
+    """
     if user_id is None:
         return False
-    now = time.monotonic()
-    exp = _AUTH_SESSIONS.get(user_id)
-    if exp is not None and now > exp:
-        AUTHENTICATED_USERS.discard(user_id)
-        _AUTH_SESSIONS.pop(user_id, None)
+    try:
+        return bool(get_security_store().user_is_authenticated(user_id, time.time()))
+    except Exception:
         return False
-    if user_id not in AUTHENTICATED_USERS:
-        return False
-    if ADMIN_IDS:
-        return user_id in ADMIN_IDS
-    return ALLOW_ANY_AUTHENTICATED_ADMIN
 
 
 def alert_recipients():
-    """Trusted alert recipients: the explicit ADMIN_IDS allowlist, nothing else.
+    """Spec 3.8.0 §7: authorized accounts with notifications enabled.
 
-    Spec 3.7.1 §3: AUTHENTICATED_USERS is a shared-password session set and
-    must NEVER receive admin notifications automatically; ADMIN_ID is only a
-    compatibility alias for the first ADMIN_IDS entry, never a fallback
-    recipient. Empty ADMIN_IDS => empty recipient list => alerts are still
-    computed and persisted, delivery is safely skipped.
+    Recipients come exclusively from authorized_accounts (logged-in users,
+    not blocked, notify_enabled). No ADMIN_ID dynamic fallback: an empty set
+    means alerts are computed and persisted but delivery is safely skipped.
     """
-    return set(ADMIN_IDS)
+    try:
+        return set(get_security_store().notify_recipients())
+    except Exception:
+        return set()
+
+
+def _classify_telegram_error(exc):
+    """Map a Telegram send failure to an outbox delivery category (§7).
+
+    Returns (category, retry_after_seconds). Permanent chat errors go straight
+    to the dead-letter queue; rate limits honour Telegram's retry_after hint.
+    """
+    text = str(exc).lower()
+    m = re.search(r"retry after (\d+)", text)
+    if "too many requests" in text or "retry after" in text:
+        retry_after = int(m.group(1)) if m else None
+        return security_store.CAT_RATE_LIMIT, retry_after
+    if ("chat not found" in text or "bot was blocked" in text
+            or "user is deactivated" in text or "peer id invalid" in text
+            or "chat_id" in text and "not found" in text):
+        return security_store.CAT_CHAT, None
+    if "timeout" in text or "timed out" in text or "network" in text \
+            or "connection" in text:
+        return security_store.CAT_NETWORK, None
+    return security_store.CAT_UNKNOWN, None
+
+
+def _alert_markup(callback_data):
+    label = "📊 Статус" if callback_data == "status" else "🌐 Сеть"
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=callback_data)]])
+
+
+async def outbox_dispatch_once(context, limit=5):
+    """One durable-outbox pass (§7): claim due events, deliver per recipient,
+    record each result. Crash-safe: events stuck in SENDING are re-claimed
+    after SENDING_STALE_SECONDS. Returns (sent, failed) for this pass.
+
+    Recipients are re-checked at delivery time: an account blocked or muted
+    since enqueue is skipped permanently (dead-letter, no retry storm).
+    Exceptions are logged by class name only — never IDs or payloads.
+    """
+    sent = failed = 0
+    try:
+        store = get_security_store()
+        due = await asyncio.to_thread(store.outbox_claim, None, limit)
+    except Exception:
+        return 0, 0
+    if not due:
+        return 0, 0
+    try:
+        active = alert_recipients()
+    except Exception:
+        active = set()
+    for ev in due:
+        payload = ev.get("payload") or {}
+        text = payload.get("text") or ""
+        cb = payload.get("callback_data")
+        try:
+            deliveries = await asyncio.to_thread(store.outbox_deliveries, ev["id"])
+        except Exception:
+            continue
+        for d in deliveries:
+            if d.get("state") in ("SENT", "DEAD_LETTER", "FAILED"):
+                continue
+            uid = d["user_id"]
+            ok, err, cat, retry_after = False, "", security_store.CAT_UNKNOWN, None
+            if uid not in active:
+                err, cat = "recipient not authorized", security_store.CAT_CHAT
+            else:
+                try:
+                    kwargs = {"chat_id": uid, "text": text, "parse_mode": "Markdown"}
+                    if cb:
+                        kwargs["reply_markup"] = _alert_markup(cb)
+                    await context.bot.send_message(**kwargs)
+                    ok = True
+                except Exception as e:
+                    err = type(e).__name__
+                    cat, retry_after = _classify_telegram_error(e)
+            try:
+                await asyncio.to_thread(store.outbox_record_delivery,
+                                        ev["id"], d["id"], ok, err, cat, retry_after)
+            except Exception:
+                continue
+            if ok:
+                sent += 1
+            else:
+                failed += 1
+                print(f"[outbox] delivery failed: {err} "
+                      f"({sent} sent this pass)", flush=True)
+    return sent, failed
+
+
+async def outbox_dispatch_job(context):
+    """Scheduled dispatcher (every 30 s). Never crashes the app (§7/§13)."""
+    try:
+        await outbox_dispatch_once(context)
+    except Exception as e:
+        print(f"[outbox] dispatch error: {type(e).__name__}", flush=True)
 
 
 async def send_alerts(context, alerts, callback_data="status"):
-    """Deliver alerts to each recipient independently. Returns (sent, failed).
+    """Durable alerts: save to the outbox first, then attempt delivery (§7).
 
-    A failing recipient never blocks the others (§6 item 10). Exception text
-    and recipient IDs are never logged (§3.1.10).
+    Returns (sent, failed) for the immediate pass. Duplicate events within a
+    5-minute window are suppressed by the idempotency key, so a repeating
+    monitor never floods the queue but never loses a distinct alert either.
+    Exception text and recipient IDs are never logged (§3.1.10).
     """
     recipients = sorted(alert_recipients())
-    sent = failed = 0
+    if not recipients:
+        return 0, 0
     text = "🚨 *ALERT!*\n\n" + "\n".join(alerts)
-    for rid in recipients:
-        try:
-            await context.bot.send_message(
-                chat_id=rid, text=text, parse_mode="Markdown",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("📊 Статус" if callback_data == "status"
-                                         else "🌐 Сеть", callback_data=callback_data)
-                ]]))
-            sent += 1
-        except Exception as e:
-            failed += 1
-            print(f"[alerts] delivery failed: {type(e).__name__} "
-                  f"({sent}/{len(recipients)} sent)", flush=True)
-    return sent, failed
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    key = security_store.make_idempotency_key(
+        "alerts", f"{digest}:{int(time.time() // 300)}")
+    try:
+        store = get_security_store()
+        await asyncio.to_thread(store.outbox_enqueue, incident="alerts",
+                                payload={"text": text, "callback_data": callback_data},
+                                idempotency_key=key, recipients=recipients)
+    except Exception:
+        return 0, 0
+    return await outbox_dispatch_once(context)
 
 
 SERVICES = ["docker", "cloudflared", "xray", "noip2", "fail2ban", "tor@default", "ssh", "ufw"]
@@ -204,6 +342,26 @@ def get_metrics_store():
         ensure_data_dir()
         _metrics_store = metrics_store.MetricsStore(METRICS_DB_FILE)
     return _metrics_store
+
+_security_store = None
+_owner_pw_warned = False
+
+def get_security_store():
+    """Lazy security store. Shares metrics.db per spec 3.8.0 §5 (no second DB).
+
+    First initialization performs a one-time, idempotent migration of the
+    legacy BOT_ACCESS_PASSWORD env value: it seeds a credential ONLY when the
+    credentials table is empty and never rotates an existing password. With no
+    env password the bot still runs — it simply refuses admin access until the
+    owner sets a password (§3), after warning the owner once per process.
+    """
+    global _security_store
+    if _security_store is None:
+        ensure_data_dir()
+        _security_store = security_store.SecurityStore(METRICS_DB_FILE)
+        if ACCESS_PASSWORD:
+            _security_store.bootstrap_env_password(ACCESS_PASSWORD)
+    return _security_store
 
 ALERT_CONFIG_FILE = os.path.join(DATA_DIR, "alert_config.json")
 ALERT_STATE_FILE = os.path.join(DATA_DIR, "alert_state.json")
@@ -2496,41 +2654,76 @@ def terminal_kb():
 # ═══════════════════════════════════════════════════════════════
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Spec 3.7.1 §3: /start NEVER grants admin privileges. Admin membership
-    # comes only from the trusted ADMIN_IDS env allowlist, and a shared
-    # password outside ADMIN_IDS never yields admin (user_is_admin enforces
-    # the allowlist regardless of authentication state).
+    # Spec 3.8.0 §3: ANY Telegram account may reach /start. Access is granted
+    # only after a successful password check; /start itself never assigns
+    # privileges. ADMIN_IDS is optional metadata and never gates this handler.
+    global _owner_pw_warned
     uid = update.effective_user.id
-    if ADMIN_IDS:
-        if uid not in ADMIN_IDS:
-            await update.message.reply_text("⛔ Доступ запрещен.")
-            return
-    elif not ALLOW_ANY_AUTHENTICATED_ADMIN:
-        # Fail closed: no allowlist and no explicit opt-in => nobody gets in,
-        # and nothing is ever assigned dynamically. Owner must set ADMIN_IDS.
+    user = update.effective_user
+    now = time.time()
+    try:
+        store = get_security_store()
+    except Exception:
         await update.message.reply_text(
-            "⚠️ Бот не настроен: владелец должен задать ADMIN_IDS в конфигурации.")
+            "⚠️ Бот временно недоступен. Попробуйте позже.")
         return
 
-    # Требуем пароль на вход для каждой новой сессии.
-    if uid not in AUTHENTICATED_USERS:
-        context.user_data["awaiting_password"] = True
+    # Живая сессия => сразу в меню (сессии живут в security store).
+    if store.user_is_authenticated(uid, now):
+        context.user_data["shell_mode"] = False
         await update.message.reply_text(
-            "🔐 Введите пароль доступа к боту.\n"
-            "Для отмены: /start"
+            f"🚀 *Добро пожаловать, Admin!*\n\n"
+            f"🖥 Сервер: `GMKtec K12`\n"
+            f"🐧 Ubuntu Server 24.04 LTS\n"
+            f"💾 RAM: 32GB | SSD: 1TB\n"
+            f"🆔 Твой ID: `{uid}`\n\n"
+            f"Используй кнопки меню 👇",
+            parse_mode="Markdown",
+            reply_markup=main_kb()
         )
         return
 
-    context.user_data['shell_mode'] = False
+    # Пароль не настроен => безопасный отказ + уведомление владельца (§3).
+    if not store.has_password():
+        await update.message.reply_text(
+            "⚠️ Бот не настроен: пароль доступа не задан.\n"
+            "Административный доступ без пароля невозможен.")
+        if not _owner_pw_warned and ADMIN_IDS:
+            _owner_pw_warned = True
+            for rid in ADMIN_IDS:
+                try:
+                    await context.bot.send_message(
+                        chat_id=rid,
+                        text="⚠️ mybot: пароль доступа не задан. "
+                             "Задайте BOT_ACCESS_PASSWORD и перезапустите "
+                             "бот для однократной миграции пароля.")
+                except Exception:
+                    pass
+        return
+
+    # Защита от перебора (§6): per-user и глобальный rate limit.
+    blocked, retry_after = store.check_block(uid, now)
+    if blocked:
+        store.log_attempt(uid, False, "blocked", now=now)
+        mins = max(1, int(retry_after // 60) + 1)
+        await update.message.reply_text(
+            f"⏳ Вход временно заблокирован. Попробуйте через ~{mins} мин.")
+        return
+    if not store.global_rate_ok(now):
+        await update.message.reply_text(
+            "⏳ Слишком много попыток входа. Попробуйте позже.")
+        return
+
+    # Новый login challenge с TTL (§6 item 7).
+    cfg = store.get_settings()
+    _AUTH_CHALLENGES[uid] = time.monotonic() + cfg["password_prompt_timeout"]
+    for old_uid in [u for u, d in _AUTH_CHALLENGES.items()
+                    if time.monotonic() > d]:
+        _AUTH_CHALLENGES.pop(old_uid, None)
+    context.user_data["awaiting_password"] = True
     await update.message.reply_text(
-        f"🚀 *Добро пожаловать, Admin!*\n\n"
-        f"🖥 Сервер: `GMKtec K12`\n"
-        f"🐧 Ubuntu Server 24.04 LTS\n"
-        f"💾 RAM: 32GB | SSD: 1TB\n"
-        f"🆔 Твой ID: `{uid}`\n\n"
-        f"Используй кнопки меню 👇",
-        parse_mode="Markdown",
-        reply_markup=main_kb()
+        "🔐 Введите пароль доступа к боту.\n"
+        "Для отмены: /start"
     )
 
 # --- Server Overview (mysw_bot 3.6.0, Etap D) --------------------------------
@@ -2923,6 +3116,25 @@ async def netcenter_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(_netc_kb()))
 
 
+def _sec_kb(rows):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(t, callback_data=c)
+                                  for t, c in row] for row in rows])
+
+
+def _sec_text(text, markup):
+    """Render a security_ui screen as a telegram reply kwargs dict."""
+    return {"text": fit_message(text), "parse_mode": "Markdown", "reply_markup": markup}
+
+
+async def security_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Opens the Security Center root screen (spec 3.8.0 §4)."""
+    if not user_is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ Доступ запрещен.")
+        return
+    text, rows = security_ui.root(get_security_store())
+    await update.message.reply_text(**_sec_text(text, _sec_kb(rows)))
+
+
 async def services_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ Доступ запрещен.")
@@ -2944,10 +3156,11 @@ async def terminal_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def logout_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    AUTHENTICATED_USERS.discard(uid)
-    _AUTH_SESSIONS.pop(uid, None)
-    _AUTH_ATTEMPTS.pop(uid, None)
-    _AUTH_BLOCK_UNTIL.pop(uid, None)
+    try:
+        get_security_store().revoke_all_sessions(uid, actor_id=uid)
+    except Exception:
+        pass
+    _AUTH_CHALLENGES.pop(uid, None)
     context.user_data.clear()
     append_audit(uid, "logout", "ok")
     await update.message.reply_text("🔒 Вы вышли из аккаунта. Для входа снова нажмите /start.")
@@ -3002,41 +3215,107 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=main_kb()
     )
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    text = (update.message.text or "").strip()
+async def _finish_login(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str):
+    """Complete a pending password login challenge via the security store.
 
-    # Шаг аутентификации паролем.
-    if context.user_data.get("awaiting_password"):
-        if _AUTH_BLOCK_UNTIL.get(uid, 0) > time.monotonic():
-            await update.message.reply_text("⏳ Вход временно заблокирован из-за слишком многих попыток. Попробуйте позже.")
-            return
+    §6: challenge TTL, per-user progressive blocks (persistent), global rate
+    limit, attempt history without the password. §4: the password never
+    appears in logs, audit rows or replies.
+    """
+    uid = update.effective_user.id
+    user = update.effective_user
+    username = getattr(user, "username", None)
+    display = getattr(user, "full_name", None) or username
+    now = time.time()
+    try:
+        store = get_security_store()
+    except Exception:
+        context.user_data["awaiting_password"] = False
+        await update.message.reply_text(
+            "⚠️ Бот временно недоступен. Попробуйте позже.")
+        return
+
+    # Безопасное завершение просроченного диалога (§6 item 7).
+    deadline = _AUTH_CHALLENGES.get(uid)
+    _AUTH_CHALLENGES.pop(uid, None)
+    if deadline is None or time.monotonic() > deadline:
         try:
             await update.message.delete()
         except Exception:
-            await update.message.reply_text("⚠️ Не удалось удалить сообщение с паролем. Удалите его вручную.")
-        if text == ACCESS_PASSWORD:
-            AUTHENTICATED_USERS.add(uid)
+            pass
+        context.user_data["awaiting_password"] = False
+        store.log_attempt(uid, False, "challenge_expired", username=username,
+                          display_name=display, now=now)
+        await update.message.reply_text(
+            "⌛ Сессия входа истекла. Начните заново: /start")
+        return
+
+    # Удаление сообщения с паролем до любых проверок (§4).
+    blocked, retry_after = store.check_block(uid, now)
+    if blocked:
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        store.log_attempt(uid, False, "blocked", username=username,
+                          display_name=display, now=now)
+        mins = max(1, int(retry_after // 60) + 1)
+        await update.message.reply_text(
+            f"⏳ Вход заблокирован. Повторите через ~{mins} мин.")
+        return
+    if not store.global_rate_ok(now):
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        await update.message.reply_text(
+            "⏳ Слишком много попыток входа. Попробуйте позже.")
+        return
+    try:
+        await update.message.delete()
+    except Exception:
+        await update.message.reply_text(
+            "⚠️ Не удалось удалить сообщение с паролем. Удалите его вручную.")
+
+    if store.verify_password(text):
+        store.clear_failures(uid)
+        store.log_attempt(uid, True, "ok", username=username,
+                          display_name=display, now=now)
+        store.create_session(uid, now)
+        context.user_data["awaiting_password"] = False
+        context.user_data["shell_mode"] = False
+        append_audit(uid, "login", "ok")
+        await update.message.reply_text("✅ Вход выполнен.", reply_markup=main_kb())
+    else:
+        res = store.register_failure(uid, now)
+        store.log_attempt(uid, False, "bad_password", username=username,
+                          display_name=display, attempt_no=res["streak"], now=now)
+        append_audit(uid, "login", "fail",
+                     "blocked" if res["blocked"] else "bad password")
+        if res["blocked"]:
             context.user_data["awaiting_password"] = False
-            context.user_data["shell_mode"] = False
-            _AUTH_SESSIONS[uid] = time.monotonic() + AUTH_SESSION_TTL_SECONDS
-            _AUTH_ATTEMPTS.pop(uid, None)
-            _AUTH_BLOCK_UNTIL.pop(uid, None)
-            append_audit(uid, "login", "ok")
+            mins = max(1, int(res["block_seconds"] // 60))
             await update.message.reply_text(
-                "✅ Вход выполнен.",
-                reply_markup=main_kb(),
-            )
+                "⏳ Слишком много неверных попыток. "
+                f"Вход заблокирован на {mins} мин.")
         else:
-            _AUTH_ATTEMPTS[uid] = _AUTH_ATTEMPTS.get(uid, 0) + 1
-            if _AUTH_ATTEMPTS[uid] >= AUTH_MAX_ATTEMPTS:
-                _AUTH_BLOCK_UNTIL[uid] = time.monotonic() + AUTH_BLOCK_SECONDS
-                _AUTH_ATTEMPTS.pop(uid, None)
-                append_audit(uid, "login", "fail", "blocked")
-                await update.message.reply_text("⏳ Слишком много неверных попыток. Вход заблокирован на 15 минут.")
-            else:
-                append_audit(uid, "login", "fail", "bad password")
-                await update.message.reply_text("❌ Неверный пароль. Попробуйте ещё раз.")
+            await update.message.reply_text("❌ Неверный пароль. Попробуйте ещё раз.")
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    # Spec 3.8.0 §6: drop duplicate updates; per-user sliding-window limit
+    # protects text input as well as callbacks.
+    if _seen_update(getattr(update, "update_id", None)):
+        return
+    if not _rate_ok(uid):
+        return
+    text = (update.message.text or "").strip()
+
+    # Шаг аутентификации паролем (spec 3.8.0 §3/§4/§6): проверяется через
+    # security store; пароль никогда не сравнивается с env-значением напрямую.
+    if context.user_data.get("awaiting_password"):
+        await _finish_login(update, context, text)
         return
 
     if not user_is_admin(uid):
@@ -3046,6 +3325,64 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await update.message.reply_text("⛔ Доступ запрещен. Нажмите /start для входа.")
         return
+
+    # Смена пароля через Security Center (spec 3.8.0 §4):
+    # два шага — текущий пароль, затем новый. Пароль никогда не логируется,
+    # не попадает в audit и удаляется из сообщения сразу после получения.
+    if context.user_data.get("chpw_state"):
+        step = context.user_data.get("chpw_state")
+        if text in menu_ui.ALL_BUTTONS or text == "🏠 Главное меню":
+            # Любой клик по меню во время смены пароля отменяет диалог.
+            context.user_data.pop("chpw_state", None)
+            await update.message.reply_text("Смена пароля отменена.", reply_markup=main_kb())
+            return
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        if text.lower() in ("отмена", "/cancel"):
+            context.user_data.pop("chpw_state", None)
+            await update.message.reply_text("Отменено. Возврат в главное меню.", reply_markup=main_kb())
+            return
+        try:
+            store = get_security_store()
+        except Exception:
+            context.user_data.pop("chpw_state", None)
+            await update.message.reply_text("❌ Хранилище недоступно. Попробуйте позже.", reply_markup=main_kb())
+            return
+        if step == "old":
+            if not store.verify_password(text):
+                await update.message.reply_text(
+                    "❌ Неверный текущий пароль. Отмените и попробуйте снова "
+                    "через 🔐 Безопасность → Сменить пароль.")
+                context.user_data.pop("chpw_state", None)
+                append_audit(uid, "password_change", "fail", "wrong current password")
+                return
+            context.user_data["chpw_state"] = "new"
+            await update.message.reply_text(
+                "✅ Текущий пароль подтверждён.\n"
+                f"Введите новый пароль (минимум {security_store.PASSWORD_MIN_LEN} символов, "
+                "без пробелов по краям).\nОтмена: /cancel")
+            return
+        if step == "new":
+            ok, reason = security_store.validate_password(text)
+            if not ok:
+                await update.message.reply_text(f"❌ Новый пароль не принят: {reason}.")
+                append_audit(uid, "password_change", "fail", "policy")
+                return
+            if store.verify_password(text):
+                await update.message.reply_text("❌ Новый пароль совпадает с текущим.")
+                return
+            ok, why = store.set_password(text, actor_id=uid)
+            if not ok:
+                await update.message.reply_text(f"❌ Не удалось сменить пароль: {why}.")
+                append_audit(uid, "password_change", "fail", "store")
+                return
+            context.user_data.pop("chpw_state", None)
+            append_audit(uid, "password_change", "ok")
+            await update.message.reply_text(
+                "✅ Пароль изменён. Действует сразу, без перезапуска.", reply_markup=main_kb())
+            return
 
     # Отменяем незавершённые операции файлового менеджера, если пользователь уходит в меню.
     if text == "🏠 Главное меню":
@@ -3062,23 +3399,29 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == "🔐 Выйти из аккаунта":
-        AUTHENTICATED_USERS.discard(uid)
-        _AUTH_SESSIONS.pop(uid, None)
-        _AUTH_ATTEMPTS.pop(uid, None)
-        _AUTH_BLOCK_UNTIL.pop(uid, None)
+        try:
+            get_security_store().revoke_all_sessions(uid, actor_id=uid)
+        except Exception:
+            pass
+        _AUTH_CHALLENGES.pop(uid, None)
         context.user_data.clear()
         append_audit(uid, "logout", "ok")
         await update.message.reply_text("🔒 Вы вышли из аккаунта. Для входа снова нажмите /start.")
         return
 
-    # Подтверждение высокого риска паролем.
+    # Подтверждение высокого риска паролем (spec 3.8.0 §4: проверка через
+    # security store, а не сравнение с env-значением).
     risk = context.user_data.get("risk_pending")
     if risk:
         try:
             await update.message.delete()
         except Exception:
             pass
-        if text != ACCESS_PASSWORD:
+        try:
+            _risk_ok = get_security_store().verify_password(text)
+        except Exception:
+            _risk_ok = False
+        if not _risk_ok:
             append_audit(uid, "risk_confirm", "fail", f"action={risk.get('action')}")
             await update.message.reply_text("❌ Неверный пароль. Опасное действие отменено.")
             context.user_data.pop("risk_pending", None)
@@ -3512,6 +3855,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🚀 Обновить бота": deploy_handler,
         "📁 Файлы": None,
         "🔐 Выйти из аккаунта": logout_handler,
+        "🔐 Безопасность": security_handler,
         "😴 Suspend": suspend_handler,
         "🔄 Перезагрузить": lambda u, c: u.message.reply_text("⚠️ Перезагрузить?", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да!", callback_data="reboot_yes"), InlineKeyboardButton("❌ Нет", callback_data="reboot_no")]])),
         "📖 Помощь": help_handler,
@@ -3630,6 +3974,11 @@ async def tgvideo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    # Spec 3.8.0 §6: update dedup + per-user command/callback rate limit.
+    if _seen_update(getattr(update, "update_id", None)):
+        return
+    if not _rate_ok(q.from_user.id):
+        return
     d = q.data
     chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
     if not user_is_admin(q.from_user.id):
@@ -3639,6 +3988,9 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async def edit(text, kb=None):
         text = fit_message(text)
+        # sec:* screens pass plain (label, callback) tuples; convert them here.
+        if kb and isinstance(kb[0][0], tuple):
+            kb = [[InlineKeyboardButton(t, callback_data=c) for t, c in row] for row in kb]
         markup = InlineKeyboardMarkup(kb) if kb else None
         for attempt in range(3):
             try:
@@ -3678,6 +4030,165 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             text, top = await asyncio.to_thread(tgv_sources_data)
             await edit(confirm + "\n\n" + text, tgv_sources_kb(top))
+
+    # Security Center (spec 3.8.0 §4).
+    # Скрытие кнопок НЕ считается защитой: каждое критическое действие
+    # ниже повторно проверяется через user_is_admin() на backend.
+    if d.startswith("sec:"):
+        try:
+            store = get_security_store()
+        except Exception:
+            await q.answer("Бот временно недоступен.", show_alert=True)
+            return
+        op = d[len("sec:"):]
+        if not user_is_admin(q.from_user.id):
+            append_audit(q.from_user.id, "sec_center", "deny")
+            await q.answer("Нет доступа.", show_alert=True)
+            return
+
+        async def sec_show(text, rows, alert=None):
+            if alert:
+                await q.answer(alert, show_alert=True)
+            await edit(text, rows)
+
+        try:
+            if op == "root":
+                text, rows = security_ui.root(store)
+                await sec_show(text, rows)
+            elif op == "chpw":
+                context.user_data["chpw_state"] = "old"
+                text, rows = security_ui.root(store)
+                await edit(text, rows)
+                await q.message.reply_text(
+                    "🔑 Введите текущий пароль.\n"
+                    "Новый пароль (≥12 символов) будет запрошен следующим сообщением.\n"
+                    "Отмена: отправьте любое другое сообщение вне этого диалога.")
+            elif op == "acc":
+                text, rows = security_ui.accounts(store)
+                await sec_show(text, rows)
+            elif op.startswith("acc_"):
+                try:
+                    target_uid = int(op[4:])
+                except ValueError:
+                    await q.answer("Некорректный аккаунт.", show_alert=True)
+                    return
+                text, rows = security_ui.account(store, target_uid)
+                await sec_show(text, rows)
+            elif op.startswith("arev_"):
+                try:
+                    target_uid = int(op[5:])
+                except ValueError:
+                    await q.answer("Некорректный аккаунт.", show_alert=True)
+                    return
+                n = store.revoke_all_sessions(target_uid, actor_id=q.from_user.id)
+                append_audit(q.from_user.id, "sec_revoke_sessions", "ok", f"user={target_uid} n={n}")
+                text, rows = security_ui.account(store, target_uid)
+                await sec_show(text, rows, alert=f"Отозвано сессий: {n}")
+            elif op.startswith("blk_"):
+                try:
+                    target_uid = int(op[4:])
+                except ValueError:
+                    await q.answer("Некорректный аккаунт.", show_alert=True)
+                    return
+                if target_uid == q.from_user.id:
+                    await q.answer("Нельзя заблокировать свой аккаунт.", show_alert=True)
+                    return
+                current = store.accounts()
+                blocked = any(a["user_id"] == target_uid and a.get("blocked") for a in current)
+                new_state = not blocked
+                ok = store.set_account_blocked(target_uid, new_state, actor_id=q.from_user.id)
+                append_audit(q.from_user.id, "sec_block" if new_state else "sec_unblock",
+                             "ok" if ok else "fail", f"user={target_uid}")
+                text, rows = security_ui.account(store, target_uid)
+                await sec_show(text, rows, alert="Аккаунт заблокирован." if new_state else "Аккаунт разблокирован.")
+            elif op.startswith("ntg_"):
+                try:
+                    target_uid = int(op[4:])
+                except ValueError:
+                    await q.answer("Некорректный аккаунт.", show_alert=True)
+                    return
+                current = store.accounts()
+                enabled = any(a["user_id"] == target_uid and a.get("notify_enabled") for a in current)
+                new_state = not enabled
+                store.set_notify_enabled(target_uid, new_state, actor_id=q.from_user.id)
+                append_audit(q.from_user.id, "sec_notify_toggle", "ok",
+                             f"user={target_uid} state={'on' if new_state else 'off'}")
+                text, rows = security_ui.account(store, target_uid)
+                await sec_show(text, rows, alert="Уведомления включены." if new_state else "Уведомления выключены.")
+            elif op.startswith("hist_"):
+                rest = op[5:].rsplit("_", 1)
+                if len(rest) == 2 and rest[0] in ("all", "ok", "fail"):
+                    filt, page_s = rest
+                    try:
+                        page = int(page_s)
+                    except ValueError:
+                        page = 0
+                else:
+                    filt, page = "all", 0
+                text, rows = security_ui.history(store, filt, page)
+                await sec_show(text, rows)
+            elif op == "set":
+                text, rows = security_ui.settings(store)
+                await sec_show(text, rows)
+            elif op.startswith("adj_"):
+                rest = op[4:].rsplit("_", 1)
+                if len(rest) != 2 or rest[1] not in ("-", "+"):
+                    await q.answer("Некорректное действие.", show_alert=True)
+                    return
+                key, sign = rest
+                ok, msg = security_ui.adjust_setting(store, key, sign, q.from_user.id)
+                if ok:
+                    append_audit(q.from_user.id, "sec_setting", "ok", f"{key}={sign}")
+                text, rows = security_ui.settings(store)
+                await sec_show(text, rows, alert=msg)
+            elif op == "ntf":
+                text, rows = security_ui.outbox(store)
+                await sec_show(text, rows)
+            elif op == "tsend":
+                recipients = store.notify_recipients()
+                if not recipients:
+                    await q.answer("Нет получателей с включёнными уведомлениями.", show_alert=True)
+                    return
+                import time as _t
+                key = security_store.make_idempotency_key("manual_test", str(_t.time()))
+                store.outbox_enqueue(
+                    incident="manual_test",
+                    payload={"text": "🧪 Тестовое уведомление из Security Center."},
+                    idempotency_key=key,
+                    recipients=recipients,
+                )
+                append_audit(q.from_user.id, "sec_test_send", "ok", f"recipients={len(recipients)}")
+                await q.answer(f"Поставлено в очередь для {len(recipients)} получателей.", show_alert=True)
+            elif op.startswith("drl_"):
+                try:
+                    outbox_id = int(op[4:])
+                except ValueError:
+                    await q.answer("Некорректная задача.", show_alert=True)
+                    return
+                n = store.outbox_retry_dead(outbox_id, actor_id=q.from_user.id)
+                append_audit(q.from_user.id, "sec_dlq_retry", "ok", f"outbox={outbox_id} n={n}")
+                text, rows = security_ui.dlq(store, 0)
+                await sec_show(text, rows, alert=f"Возвращено в очередь: {n}")
+            elif op.startswith("dlq_"):
+                try:
+                    page = int(op[4:])
+                except ValueError:
+                    page = 0
+                text, rows = security_ui.dlq(store, page)
+                await sec_show(text, rows)
+            elif op.startswith("aud_"):
+                try:
+                    page = int(op[4:])
+                except ValueError:
+                    page = 0
+                text, rows = security_ui.audit(store, page)
+                await sec_show(text, rows)
+            else:
+                await q.answer("Неизвестный экран.", show_alert=True)
+        except Exception as exc:
+            append_audit(q.from_user.id, "sec_center", "error", f"{d}: {exc}"[:200])
+            await q.answer("Ошибка Security Center.", show_alert=True)
+        return
 
     # Файловый менеджер
     if d.startswith("fs_"):
@@ -5160,9 +5671,9 @@ async def metrics_collect_job(context):
 
 async def monitor(context: ContextTypes.DEFAULT_TYPE):
     global alert_cooldown
-    # Spec 3.7.1 §3: no early return based on ADMIN_ID/AUTHENTICATED_USERS.
-    # Collection and alert-state persistence always run; delivery is skipped
-    # when the ADMIN_IDS allowlist is empty.
+    # Spec 3.8.0 §7: collection and alert-state persistence always run;
+    # recipients come from authorized accounts (notify_recipients()), delivery
+    # is skipped when that set is empty.
     now = datetime.now()
 
     def should_alert(key, minutes=30):
@@ -5452,6 +5963,7 @@ if __name__ == "__main__":
     app.job_queue.run_repeating(monitor, interval=120, first=30)
     app.job_queue.run_repeating(metrics_collect_job, interval=300, first=60)
     app.job_queue.run_repeating(netc_alerts_job, interval=300, first=150)
+    app.job_queue.run_repeating(outbox_dispatch_job, interval=30, first=20)
     app.job_queue.run_repeating(
         poll_watchdog, interval=POLL_WATCH_INTERVAL, first=45
     )
