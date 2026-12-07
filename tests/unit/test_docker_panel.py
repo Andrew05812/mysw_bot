@@ -127,13 +127,24 @@ def run(coro):
 
 
 def _iso(monkeypatch, client, admin=(1,)):
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", set(admin))
+    """3.8.0: real SecurityStore in a temp DB; admin ids get live sessions."""
+    import os
+    import tempfile
+    import time
+
+    import security_store
+    path = os.path.join(tempfile.mkdtemp(prefix="mybot_dpanel_"), "security.db")
+    store = security_store.SecurityStore(path)
+    store.bootstrap_env_password(bot.ACCESS_PASSWORD)
+    for uid in admin:
+        store.create_session(uid, time.time())
+    monkeypatch.setattr(bot, "_security_store", store)
     monkeypatch.setattr(bot, "ADMIN_IDS", set(admin))
-    monkeypatch.setattr(bot, "_AUTH_SESSIONS", {})
-    monkeypatch.setattr(bot, "_AUTH_ATTEMPTS", {})
-    monkeypatch.setattr(bot, "_AUTH_BLOCK_UNTIL", {})
     monkeypatch.setattr(bot, "append_audit", lambda *a, **k: None)
     monkeypatch.setattr(bot, "docker_client", client)
+    bot._RATE_HITS.clear()
+    bot._SEEN_UPDATES.clear()
+    bot._AUTH_CHALLENGES.clear()
 
 
 def _callbacks(keyboard):

@@ -1,17 +1,21 @@
-"""Spec 3.7.1 §3.4 — security tests for the ADMIN_IDS allowlist admin model.
+"""Spec 3.8.0 §3 — security tests for password-based admin access.
 
-Scenarios cover: /start never grants privileges, no first-user takeover,
-shared password outside ADMIN_IDS never yields admin, delivery goes only to
-the allowlist, empty ADMIN_IDS degrades safely (compute+persist, skip send),
-per-recipient failure isolation, idempotence and concurrency, no ID/secret
-leak in logs.
+Scenarios cover: /start never grants privileges to anyone, no password means
+safe refusal + owner notification, the shared password grants a session to
+ANY account (ADMIN_IDS is not an access gate), alerts go only to authorized
+accounts with notifications enabled, per-recipient failure isolation, no
+ID/secret leak in logs, monitor survives with empty recipients, concurrent
+and repeated /start are safe.
 """
 import asyncio
 import os
+import tempfile
+import time
 
 import pytest
 
 import bot
+import security_store
 
 
 # ---- doubles ----------------------------------------------------------------
@@ -54,78 +58,115 @@ class _Ctx:
         self.user_data = {}
 
 
-# ---- §3.4 scenario 1: /start without privileges ----------------------------
+# ---- helpers ----------------------------------------------------------------
+
+def _new_store(seed_password=True):
+    path = os.path.join(tempfile.mkdtemp(prefix="mybot_adminsec_"), "security.db")
+    store = security_store.SecurityStore(path)
+    if seed_password:
+        store.bootstrap_env_password(bot.ACCESS_PASSWORD)
+    return store
+
+
+def _iso(monkeypatch, store=None, admin=()):
+    store = store if store is not None else _new_store()
+    monkeypatch.setattr(bot, "_security_store", store)
+    monkeypatch.setattr(bot, "ADMIN_IDS", set(admin))
+    monkeypatch.setattr(bot, "_owner_pw_warned", False)
+    monkeypatch.setattr(bot, "append_audit", lambda *a, **k: None)
+    bot._RATE_HITS.clear()
+    bot._SEEN_UPDATES.clear()
+    bot._AUTH_CHALLENGES.clear()
+    return store
+
+
+# ---- §3: /start never grants privileges -------------------------------------
 
 def test_start_does_not_grant_admin(monkeypatch):
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", set())
-    monkeypatch.setattr(bot, "ADMIN_IDS", {1})
+    _iso(monkeypatch, admin={1})
     upd = _Update(1)
     ctx = _Ctx(_Bot())
     asyncio.run(bot.start(upd, ctx))
-    # /start only asks for the password; it grants nothing by itself.
     assert ctx.user_data.get("awaiting_password") is True
     assert bot.user_is_admin(1) is False
-    assert 1 not in bot.AUTHENTICATED_USERS
 
 
 def test_start_never_mutates_admin_ids(monkeypatch):
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", set())
-    monkeypatch.setattr(bot, "ADMIN_IDS", {1, 2})
+    _iso(monkeypatch, admin={1, 2})
     ctx = _Ctx(_Bot())
     asyncio.run(bot.start(_Update(1), ctx))
     asyncio.run(bot.start(_Update(2), ctx))
     assert bot.ADMIN_IDS == {1, 2}
-    assert bot.ADMIN_ID == next(iter({1, 2})) or bot.ADMIN_ID is None
 
 
-# ---- §3.4 scenario 2: first user after restart / empty allowlist -----------
+# ---- §3: no password => safe refusal + owner notification --------------------
 
-def test_first_user_is_not_promoted_without_allowlist(monkeypatch):
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", set())
-    monkeypatch.setattr(bot, "ADMIN_IDS", set())
-    monkeypatch.setattr(bot, "ALLOW_ANY_AUTHENTICATED_ADMIN", False)
+def test_no_password_denies_and_warns_owner(monkeypatch):
+    store = _new_store(seed_password=False)
+    _iso(monkeypatch, store=store, admin={5})
     upd = _Update(42)
-    ctx = _Ctx(_Bot())
+    b = _Bot()
+    ctx = _Ctx(b)
     asyncio.run(bot.start(upd, ctx))
-    assert "awaiting_password" not in (ctx.user_data or {})
-    assert upd.message.sent_text is not None and "ADMIN_IDS" in upd.message.sent_text
-    assert bot.ADMIN_ID is None
-    assert bot.alert_recipients() == set()
+    assert upd.message.sent_text is not None
+    assert "не настроен" in upd.message.sent_text
+    assert bot.user_is_admin(42) is False
+    assert ctx.user_data.get("awaiting_password") is not True
+    assert 5 in b.sent  # owner notified to configure a password
 
 
-# ---- §3.4 scenario 3: shared password outside ADMIN_IDS --------------------
+def test_no_password_no_warning_without_admin_ids(monkeypatch):
+    """§3: with empty ADMIN_IDS the bot must still start and refuse safely."""
+    store = _new_store(seed_password=False)
+    _iso(monkeypatch, store=store, admin=set())
+    upd = _Update(42)
+    b = _Bot()
+    asyncio.run(bot.start(upd, _Ctx(b)))
+    assert upd.message.sent_text is not None and "не настроен" in upd.message.sent_text
+    assert b.sent == []  # nobody to notify; no crash, no access granted
 
-def test_password_outside_allowlist_gives_no_admin(monkeypatch):
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", set())
-    monkeypatch.setattr(bot, "ADMIN_IDS", {1})
-    monkeypatch.setattr(bot, "_AUTH_BLOCK_UNTIL", {})
-    monkeypatch.setattr(bot, "_AUTH_ATTEMPTS", {})
-    monkeypatch.setattr(bot, "append_audit", lambda *a, **k: None)
+
+# ---- §3: password = admin for ANY account (ADMIN_IDS is not an access gate) --
+
+def test_password_grants_admin_to_any_account(monkeypatch):
+    store = _iso(monkeypatch, admin={1})
     ctx = _Ctx(_Bot())
     ctx.user_data["awaiting_password"] = True
+    bot._AUTH_CHALLENGES[2] = time.monotonic() + 120
     asyncio.run(bot.handle_text(_Update(2, text=bot.ACCESS_PASSWORD), ctx))
-    # authenticated with the shared password ...
-    assert 2 in bot.AUTHENTICATED_USERS
-    # ... but NOT an admin.
-    assert bot.user_is_admin(2) is False
+    assert bot.user_is_admin(2) is True
+    assert ctx.user_data["awaiting_password"] is False
 
 
-# ---- §3.4 scenario 4: ADMIN_IDS member recognized --------------------------
+def test_already_authenticated_goes_straight_to_menu(monkeypatch):
+    store = _iso(monkeypatch)
+    store.create_session(1, time.time())
+    ctx = _Ctx(_Bot())
+    upd = _Update(1)
+    asyncio.run(bot.start(upd, ctx))
+    assert upd.message.sent_text is not None
+    assert "Введите пароль" not in upd.message.sent_text
+    assert not ctx.user_data.get("awaiting_password")
 
-def test_allowlist_member_is_admin_after_auth(monkeypatch):
-    import time as _t
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", {1})
-    monkeypatch.setattr(bot, "_AUTH_SESSIONS", {1: _t.monotonic() + 3600})
-    monkeypatch.setattr(bot, "ADMIN_IDS", {1, 2})
-    assert bot.user_is_admin(1) is True
-    assert bot.user_is_admin(2) is False  # in allowlist, not authenticated
+
+# ---- §7: delivery only to authorized accounts with notifications ------------
+
+def test_alerts_go_only_to_notify_recipients(monkeypatch):
+    store = _iso(monkeypatch)
+    for uid in (7, 8, 9):
+        store.create_session(uid, time.time())
+    monkeypatch.setattr(bot, "ADMIN_IDS", set())  # never a fallback
+    b = _Bot()
+    sent, failed = asyncio.run(bot.send_alerts(_Ctx(b), ["x"]))
+    assert sorted(b.sent) == [7, 8, 9]
+    assert (sent, failed) == (3, 0)
 
 
-# ---- §3.4 scenarios 5-7: delivery only to the allowlist --------------------
-
-def test_alerts_go_only_to_admin_ids(monkeypatch):
-    monkeypatch.setattr(bot, "ADMIN_IDS", {7})
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", {7, 8, 9})
+def test_notify_disabled_excludes_recipient(monkeypatch):
+    store = _iso(monkeypatch)
+    for uid in (7, 8):
+        store.create_session(uid, time.time())
+    store.set_notify_enabled(8, False)
     b = _Bot()
     sent, failed = asyncio.run(bot.send_alerts(_Ctx(b), ["x"]))
     assert b.sent == [7]
@@ -133,15 +174,17 @@ def test_alerts_go_only_to_admin_ids(monkeypatch):
 
 
 def test_one_failing_recipient_does_not_block_others(monkeypatch):
-    monkeypatch.setattr(bot, "ADMIN_IDS", {7, 8, 9})
+    store = _iso(monkeypatch)
+    for uid in (7, 8, 9):
+        store.create_session(uid, time.time())
     b = _Bot(fail_on={8})
     sent, failed = asyncio.run(bot.send_alerts(_Ctx(b), ["x"]))
     assert sorted(b.sent) == [7, 9]
     assert (sent, failed) == (2, 1)
 
 
-def test_empty_admin_ids_skips_delivery_without_error(monkeypatch):
-    monkeypatch.setattr(bot, "ADMIN_IDS", set())
+def test_empty_recipients_skips_delivery_without_error(monkeypatch):
+    _iso(monkeypatch)
     b = _Bot()
     sent, failed = asyncio.run(bot.send_alerts(_Ctx(b), ["x"]))
     assert (sent, failed) == (0, 0)
@@ -149,14 +192,16 @@ def test_empty_admin_ids_skips_delivery_without_error(monkeypatch):
 
 
 def test_alert_recipients_returns_copy(monkeypatch):
-    monkeypatch.setattr(bot, "ADMIN_IDS", {1, 2})
+    store = _iso(monkeypatch)
+    store.create_session(1, time.time())
     r = bot.alert_recipients()
     r.add(999)
-    assert bot.ADMIN_IDS == {1, 2}
+    assert bot.alert_recipients() == {1}
 
 
 def test_delivery_failure_logs_no_ids_or_secrets(monkeypatch, capsys):
-    monkeypatch.setattr(bot, "ADMIN_IDS", {123456789})
+    store = _iso(monkeypatch)
+    store.create_session(123456789, time.time())
     b = _Bot(fail_on={123456789})
     asyncio.run(bot.send_alerts(_Ctx(b), ["x"]))
     out = capsys.readouterr().out
@@ -164,10 +209,11 @@ def test_delivery_failure_logs_no_ids_or_secrets(monkeypatch, capsys):
     assert "RuntimeError" in out  # error class only, no payload/IDs
 
 
-# ---- §3.4 scenario 8: no transient admin after restart ---------------------
+# ---- monitor keeps working with no recipients at all ------------------------
 
-def test_monitor_runs_and_persists_with_empty_allowlist(tmp_data_dir, monkeypatch):
-    """Empty ADMIN_IDS must not break collection/state persistence (§3.4/§6)."""
+def test_monitor_runs_and_persists_with_empty_store(tmp_data_dir, monkeypatch):
+    """Empty recipients must not break collection/state persistence (§3/§6)."""
+    _iso(monkeypatch, admin=set())
     monkeypatch.setattr(bot, "ALERT_CONFIG_FILE",
                         os.path.join(str(tmp_data_dir), "alert_config.json"))
     monkeypatch.setattr(bot, "ALERT_STATE_FILE",
@@ -182,24 +228,21 @@ def test_monitor_runs_and_persists_with_empty_allowlist(tmp_data_dir, monkeypatc
     monkeypatch.setattr(bot, "backup_config", {"last_run_ts": 0, "backup_root": "/tmp"})
     monkeypatch.setattr(bot, "autoheal_tick", lambda: [])
     monkeypatch.setattr(bot, "scheduler_tick", lambda: [])
-    monkeypatch.setattr(bot, "ADMIN_IDS", set())
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", {5, 6})
 
     b = _Bot()
     asyncio.run(bot.monitor(_Ctx(b)))
     asyncio.run(bot.monitor(_Ctx(b)))
-    # CPU alert fired (confirm=2) but nobody outside the allowlist is notified.
+    # CPU alert fired (confirm=2) but there are no notify recipients.
     assert b.sent == []
     # Engine state was still computed and persisted.
     assert os.path.exists(bot.ALERT_STATE_FILE)
     monkeypatch.setattr(bot, "_alert_engine", None)
 
 
-# ---- §3.4 scenario 9: concurrent / repeated /start -------------------------
+# ---- concurrency / idempotence ------------------------------------------------
 
 def test_concurrent_start_calls_are_safe(monkeypatch):
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", set())
-    monkeypatch.setattr(bot, "ADMIN_IDS", {1})
+    store = _iso(monkeypatch, admin={1})
 
     async def _run():
         ctxs = [_Ctx(_Bot()) for _ in range(5)]
@@ -209,29 +252,16 @@ def test_concurrent_start_calls_are_safe(monkeypatch):
 
     asyncio.run(_run())
     assert bot.ADMIN_IDS == {1}
-    assert bot.AUTHENTICATED_USERS == set()  # /start alone authenticates nobody
+    for uid in (1, 2, 3):
+        assert bot.user_is_admin(uid) is False  # /start alone authenticates nobody
 
 
 def test_repeated_start_is_idempotent(monkeypatch):
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", {1})
-    monkeypatch.setattr(bot, "ADMIN_IDS", {1})
+    store = _iso(monkeypatch)
+    store.create_session(1, time.time())
     ctx = _Ctx(_Bot())
     for _ in range(3):
-        upd = _Update(1)
-        asyncio.run(bot.start(upd, ctx))
-    assert bot.ADMIN_IDS == {1}
+        asyncio.run(bot.start(_Update(1), ctx))
+    assert bot.ADMIN_IDS == set()
     # already authenticated -> straight to the menu, no repeated password request
     assert not ctx.user_data.get("awaiting_password")
-
-
-# ---- §3.2: lenient fallback is explicit opt-in only ------------------------
-
-def test_lenient_fallback_requires_explicit_flag(monkeypatch):
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", {3})
-    monkeypatch.setattr(bot, "ADMIN_IDS", set())
-    monkeypatch.setattr(bot, "ALLOW_ANY_AUTHENTICATED_ADMIN", False)
-    assert bot.user_is_admin(3) is False
-    # even with the flag on, recipients stay empty (allowlist-only delivery)
-    monkeypatch.setattr(bot, "ALLOW_ANY_AUTHENTICATED_ADMIN", True)
-    assert bot.user_is_admin(3) is True
-    assert bot.alert_recipients() == set()

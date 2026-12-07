@@ -96,7 +96,20 @@ def test_monitor_uses_engine_without_crash(isolated_engine, monkeypatch):
     monkeypatch.setattr(bot, "scheduler_tick", lambda: [])
     monkeypatch.setattr(bot, "ADMIN_ID", 1)
     monkeypatch.setattr(bot, "ADMIN_IDS", {1})
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", {1})
+
+    def _install_store(monkeypatch):
+        import os
+        import tempfile
+        import time
+
+        import security_store
+        path = os.path.join(tempfile.mkdtemp(prefix="mybot_alert_"), "security.db")
+        store = security_store.SecurityStore(path)
+        store.bootstrap_env_password(bot.ACCESS_PASSWORD)
+        store.create_session(1, time.time())  # account 1 -> notify recipient
+        monkeypatch.setattr(bot, "_security_store", store)
+
+    _install_store(monkeypatch)
 
     asyncio.run(bot.monitor(FakeCtx()))
     # two consecutive 95% samples are needed (confirm=2); first monitor run
