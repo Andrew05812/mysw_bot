@@ -22,8 +22,8 @@ def ui(monkeypatch):
     monkeypatch.setattr(bot, "host_run", H.fake_host_run)
     monkeypatch.setattr(bot, "append_audit", lambda *a, **k: None)
     monkeypatch.setattr(bot, "docker_client", None)
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", {H.USER_ID})
-    monkeypatch.setattr(bot, "_AUTH_SESSIONS", {H.USER_ID: 10 ** 9})
+    H.authenticate()
+    H.reset_guards()
 
 
 def screen_text(result):
@@ -187,8 +187,7 @@ def test_tgvideo_status_checks_mtproxy_with_host_port(ui, monkeypatch):
 
 
 def test_non_admin_sees_only_denial(ui, monkeypatch):
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", set())
-    monkeypatch.setattr(bot, "_AUTH_SESSIONS", {})
+    H.revoke_user()
     leaked = []
     for action in command_actions():
         result = run_action(action, auth=False)

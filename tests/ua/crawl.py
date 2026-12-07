@@ -92,9 +92,13 @@ def check_calls(calls):
 
 
 def run_action(action, auth=True):
+    # 3.8.0: admin state = durable session; guards are per-process ephemeral
+    # and cleared so flood protection does not distort scenario coverage.
     if auth:
-        bot.AUTHENTICATED_USERS.add(H.USER_ID)
-        bot._AUTH_SESSIONS[H.USER_ID] = 10 ** 9
+        H.authenticate()
+    else:
+        H.revoke_user()
+    H.reset_guards()
     rec = H.Recorder()
     H.GLOBAL_REC = rec
     ctx = H.FakeContext(rec)
@@ -152,8 +156,7 @@ def save(results):
 
 def main():
     sandbox.setup()
-    bot.AUTHENTICATED_USERS.add(H.USER_ID)
-    bot._AUTH_SESSIONS[H.USER_ID] = 10 ** 9
+    H.authenticate()
     queue = text_actions() + command_actions()
     results = []
     seen = set()

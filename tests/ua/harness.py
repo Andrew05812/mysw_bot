@@ -15,11 +15,13 @@ Checks applied to every produced message:
   * empty or None message body
 """
 import asyncio
+import itertools
 import json
 import os
 import re
 import sys
 import tempfile
+import time
 import types
 
 TMP = tempfile.mkdtemp(prefix="ua_")
@@ -56,6 +58,7 @@ sys.modules.setdefault("docker", fake_docker)
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 import bot  # noqa: E402
+import security_store  # noqa: E402
 
 bot.DATA_DIR = TMP
 bot.BACKUP_CONFIG_FILE = os.path.join(TMP, "backup_config.json")
@@ -67,10 +70,33 @@ bot.DOCKER_MONITOR_STATE_FILE = os.path.join(TMP, "docker_monitor_state.json")
 
 USER_ID = 1001
 ADMIN_IDS = {USER_ID}
-# 3.7.1: bot may already be imported by the root conftest with an empty
-# ADMIN_IDS; apply the harness allowlist so scenario tests exercise the
-# production-like trusted-admin path instead of the removed legacy fallback.
+# Legacy alert allowlist (monitor fallback); NOT an access gate in 3.8.0.
 bot.ADMIN_IDS = set(ADMIN_IDS)
+
+# Spec 3.8.0 §3: admin access = live session in the persistent security
+# store. The harness installs a real store in a temp DB and seeds the owner
+# account with the env password, replacing the removed in-memory globals.
+SEC_STORE = security_store.SecurityStore(os.path.join(TMP, "security.db"))
+SEC_STORE.bootstrap_env_password("test-password")
+SEC_STORE.create_session(USER_ID, time.time())
+bot._security_store = SEC_STORE
+
+_UPDATE_SEQ = itertools.count(1)
+
+
+def reset_guards():
+    """Clear ephemeral flood-protection state between scenario actions."""
+    bot._RATE_HITS.clear()
+    bot._SEEN_UPDATES.clear()
+    bot._AUTH_CHALLENGES.clear()
+
+
+def authenticate(user_id=USER_ID):
+    SEC_STORE.create_session(user_id, time.time())
+
+
+def revoke_user(user_id=USER_ID):
+    SEC_STORE.revoke_all_sessions(user_id, actor_id=1)
 
 
 
@@ -370,7 +396,9 @@ class FakeJobQueue:
 class FakeUpdate:
     def __init__(self, rec, text=None, data=None, user_id=USER_ID):
         self.rec = rec
-        self.update_id = abs(hash((text, data))) % 1000000
+        # Real Telegram update ids are unique and monotonic; hashing the
+        # content would collide and trip the 3.8.0 update-dedup guard.
+        self.update_id = next(_UPDATE_SEQ)
         self.effective_user = FakeUser(user_id)
         self.effective_chat = FakeChat(user_id)
         self.message = None

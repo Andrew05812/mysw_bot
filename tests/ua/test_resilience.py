@@ -151,8 +151,7 @@ def test_screen_is_retried_after_gateway_error(monkeypatch):
 
     from telegram.error import TelegramError
 
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", {H.USER_ID})
-    monkeypatch.setattr(bot, "_AUTH_SESSIONS", {H.USER_ID: 10 ** 9})
+    H.authenticate()  # 3.8.0: durable session instead of in-memory globals
     monkeypatch.setattr(bot.asyncio, "sleep", _no_sleep)
     monkeypatch.setattr(bot, "get_system_stats", lambda: "📊 status screen")
     rec = H.Recorder()

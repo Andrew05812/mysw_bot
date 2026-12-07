@@ -1,8 +1,11 @@
 """Handler tests with Telegram-like stubs (no real Telegram, no SSH/Docker)."""
 import asyncio
+import os
+import tempfile
 import time
 
 import bot
+import security_store
 
 
 class StubUser:
@@ -77,20 +80,31 @@ def run(coro):
 
 
 def _iso(monkeypatch, auth=(), admin=(), sessions=None):
-    monkeypatch.setattr(bot, "AUTHENTICATED_USERS", set(auth))
+    """3.8.0: install a real SecurityStore in a temp DB. Admin access = live
+    session; AUTHENTICATED_USERS/_AUTH_* in-memory globals are gone."""
+    path = os.path.join(tempfile.mkdtemp(prefix="mybot_handlers_"), "security.db")
+    store = security_store.SecurityStore(path)
+    store.bootstrap_env_password(bot.ACCESS_PASSWORD)
+    for uid in set(auth) | set(sessions or {}):
+        store.create_session(uid, time.time())
+    monkeypatch.setattr(bot, "_security_store", store)
     monkeypatch.setattr(bot, "ADMIN_IDS", set(admin))
-    monkeypatch.setattr(bot, "_AUTH_SESSIONS", dict(sessions or {}))
-    monkeypatch.setattr(bot, "_AUTH_ATTEMPTS", {})
-    monkeypatch.setattr(bot, "_AUTH_BLOCK_UNTIL", {})
     monkeypatch.setattr(bot, "append_audit", lambda *a, **k: None)
+    bot._RATE_HITS.clear()
+    bot._SEEN_UPDATES.clear()
+    bot._AUTH_CHALLENGES.clear()
+    return store
 
 
-def test_start_denies_non_admin(monkeypatch):
+def test_start_requires_password_for_any_account(monkeypatch):
+    """3.8.0 §3: /start grants nothing; every account is asked for the password."""
     _iso(monkeypatch, admin={1})
     upd = StubUpdate(2)
-    run(bot.start(upd, StubContext()))
+    ctx = StubContext()
+    run(bot.start(upd, ctx))
     assert upd.message.sent_text is not None
-    assert "awaiting_password" not in upd.message.sent_text.lower() or True
+    assert ctx.user_data.get("awaiting_password") is True
+    assert bot.user_is_admin(2) is False
 
 
 def test_start_asks_password_for_admin_without_session(monkeypatch):
@@ -227,46 +241,46 @@ def test_tgv_pause_invalid_callback_rejected(monkeypatch):
 
 
 def test_handle_text_correct_password_creates_session(monkeypatch):
-    _iso(monkeypatch)
+    store = _iso(monkeypatch)
     ctx = StubContext()
     ctx.user_data["awaiting_password"] = True
+    bot._AUTH_CHALLENGES[55] = time.monotonic() + 120
     run(bot.handle_text(StubUpdate(55, text=bot.ACCESS_PASSWORD), ctx))
-    assert 55 in bot.AUTHENTICATED_USERS
-    assert 55 in bot._AUTH_SESSIONS
-    assert bot._AUTH_SESSIONS[55] > time.monotonic()
+    assert store.user_is_authenticated(55, time.time()) is True
     assert ctx.user_data["awaiting_password"] is False
 
 
 def test_handle_text_wrong_password_blocks_after_limit(monkeypatch):
-    _iso(monkeypatch)
+    store = _iso(monkeypatch)
     ctx = StubContext()
     ctx.user_data["awaiting_password"] = True
-    for _ in range(bot.AUTH_MAX_ATTEMPTS):
+    limit = store.get_settings()["max_attempts"]
+    for _ in range(limit):
+        bot._AUTH_CHALLENGES[66] = time.monotonic() + 120
         run(bot.handle_text(StubUpdate(66, text="definitely-wrong"), ctx))
-    assert 66 in bot._AUTH_BLOCK_UNTIL
-    assert 66 not in bot.AUTHENTICATED_USERS
+    blocked, _retry = store.check_block(66, time.time())
+    assert blocked is True
+    assert store.user_is_authenticated(66, time.time()) is False
 
 
 def test_handle_text_blocked_short_circuits(monkeypatch):
-    _iso(monkeypatch)
-    monkeypatch.setattr(bot, "_AUTH_BLOCK_UNTIL", {77: time.monotonic() + 100})
+    store = _iso(monkeypatch)
+    for _ in range(store.get_settings()["max_attempts"]):
+        store.register_failure(77, time.time())
     ctx = StubContext()
     ctx.user_data["awaiting_password"] = True
+    bot._AUTH_CHALLENGES[77] = time.monotonic() + 120
     run(bot.handle_text(StubUpdate(77, text=bot.ACCESS_PASSWORD), ctx))
-    assert 77 not in bot.AUTHENTICATED_USERS
+    assert store.user_is_authenticated(77, time.time()) is False
 
 
 def test_logout_handler_clears_state(monkeypatch):
-    _iso(monkeypatch, auth={88}, sessions={88: time.monotonic() + 100})
-    monkeypatch.setattr(bot, "_AUTH_ATTEMPTS", {88: 2})
-    monkeypatch.setattr(bot, "_AUTH_BLOCK_UNTIL", {88: time.monotonic() + 50})
+    store = _iso(monkeypatch, auth={88})
     ctx = StubContext()
     ctx.user_data = {"k": 1}
+    bot._AUTH_CHALLENGES[88] = time.monotonic() + 120
     run(bot.logout_handler(StubUpdate(88), ctx))
-    assert 88 not in bot.AUTHENTICATED_USERS
-    assert 88 not in bot._AUTH_SESSIONS
-    assert 88 not in bot._AUTH_ATTEMPTS
-    assert 88 not in bot._AUTH_BLOCK_UNTIL
+    assert store.user_is_authenticated(88, time.time()) is False
     assert ctx.user_data == {}
 
 
