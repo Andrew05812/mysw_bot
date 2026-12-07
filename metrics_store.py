@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 
 # Metric columns we accept. Order defines SELECT order.
 METRICS = (
@@ -46,14 +47,38 @@ class MetricsStore:
     # ---- internals -------------------------------------------------------
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=5.0)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except Exception:
+            # Close the handle before re-raising: an open fd on a corrupt file
+            # would block quarantine rename on Windows.
+            conn.close()
+            raise
         return conn
+
+    @contextmanager
+    def _txn(self):
+        """Transactional connection that is always closed on exit.
+
+        ``with sqlite3.connect(...)`` only commits/rolls back; on Windows the
+        still-open handle keeps the file locked and breaks quarantine-rename
+        of a corrupt DB (os.replace fails while a connection is open).
+        """
+        conn = self._connect()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _ensure_schema(self) -> None:
         cols = ",\n        ".join(f"{m} REAL" for m in METRICS)
         try:
-            with self._connect() as conn:
+            with self._txn() as conn:
                 conn.execute(
                     f"CREATE TABLE IF NOT EXISTS samples (\n"
                     f"        ts INTEGER NOT NULL,\n        {cols}\n    )")
@@ -69,7 +94,7 @@ class MetricsStore:
                                f"{self.path}.corrupt-{int(time.time())}{suffix}")
             except OSError:
                 pass
-        with self._connect() as conn:
+        with self._txn() as conn:
             conn.execute(
                 f"CREATE TABLE IF NOT EXISTS samples (\n"
                 f"        ts INTEGER NOT NULL,\n        {cols}\n    )")
@@ -88,14 +113,14 @@ class MetricsStore:
                f"VALUES (?, {', '.join('?' * len(cols))})")
         params = [ts] + [values[m] for m in cols]
         try:
-            with self._connect() as conn:
+            with self._txn() as conn:
                 conn.execute(sql, params)
             return True
         except sqlite3.DatabaseError:
             # Corrupt file: quarantine, re-init, retry once.
             self._quarantine_and_init(",\n        ".join(f"{m} REAL" for m in METRICS))
             try:
-                with self._connect() as conn:
+                with self._txn() as conn:
                     conn.execute(sql, params)
                 return True
             except sqlite3.DatabaseError:
@@ -107,7 +132,7 @@ class MetricsStore:
         cutoff = now - self.retention_sec
         deleted = 0
         try:
-            with self._connect() as conn:
+            with self._txn() as conn:
                 cur = conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
                 deleted = cur.rowcount if cur.rowcount > 0 else 0
                 total = conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
@@ -121,7 +146,7 @@ class MetricsStore:
                         deleted += max(cur2.rowcount, 0)
             # Checkpoint outside the write transaction (TRUNCATE fails inside one).
             try:
-                with self._connect() as conn:
+                with self._txn() as conn:
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.Error:
                 pass
@@ -133,7 +158,7 @@ class MetricsStore:
     def fetch(self, ts_from: int, ts_to: int) -> list[tuple]:
         """Raw rows as (ts, {metric: value})."""
         try:
-            with self._connect() as conn:
+            with self._txn() as conn:
                 rows = conn.execute(
                     "SELECT ts, " + ", ".join(METRICS) +
                     " FROM samples WHERE ts >= ? AND ts <= ? ORDER BY ts",
@@ -158,7 +183,7 @@ class MetricsStore:
         width = span / max_points
         points: list[tuple] = []
         try:
-            with self._connect() as conn:
+            with self._txn() as conn:
                 rows = conn.execute(
                     f"SELECT ts, {metric} FROM samples WHERE ts >= ? AND ts <= ? AND {metric} IS NOT NULL ORDER BY ts",
                     (ts_from, ts_to)).fetchall()
@@ -178,7 +203,7 @@ class MetricsStore:
         if metric not in METRICS:
             return None
         try:
-            with self._connect() as conn:
+            with self._txn() as conn:
                 row = conn.execute(
                     f"SELECT MIN({metric}), MAX({metric}), AVG({metric}), COUNT({metric}) "
                     f"FROM samples WHERE ts >= ? AND ts <= ?",
@@ -193,7 +218,7 @@ class MetricsStore:
         """Most recent value per metric: {metric: (ts, value)}. Used for 'UNKNOWN when absent'."""
         result: dict = {}
         try:
-            with self._connect() as conn:
+            with self._txn() as conn:
                 for m in metrics:
                     if m not in METRICS:
                         continue
@@ -208,7 +233,7 @@ class MetricsStore:
     def outages(self, ts_from: int, ts_to: int, max_gap_sec: int = 1800) -> list[tuple]:
         """Gaps longer than max_gap_sec with no samples: [(gap_start, gap_end), ...]."""
         try:
-            with self._connect() as conn:
+            with self._txn() as conn:
                 rows = [r[0] for r in conn.execute(
                     "SELECT DISTINCT ts FROM samples WHERE ts >= ? AND ts <= ? ORDER BY ts",
                     (ts_from, ts_to)).fetchall()]
@@ -226,7 +251,7 @@ class MetricsStore:
 
     def count(self) -> int:
         try:
-            with self._connect() as conn:
+            with self._txn() as conn:
                 return conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
         except sqlite3.DatabaseError:
             return 0
