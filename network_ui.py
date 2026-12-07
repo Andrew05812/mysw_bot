@@ -396,6 +396,75 @@ def render_menu(interfaces: Optional[List[Dict[str, Any]]] = None,
     return _clamp("\n".join(lines))
 
 
+def render_gateway(gw: Optional[Dict[str, Any]] = None,
+                   gw_cfg: Optional[Dict[str, Any]] = None) -> str:
+    """Gateway peer diagnostics (3.7.1 section 4). UNKNOWN-safe: missing
+    summary or ok=None renders as "нет данных", never as 0 ms / 0% loss."""
+    gw_cfg = gw_cfg if isinstance(gw_cfg, dict) else {}
+    lines = ["*Gateway (tailscale ping)*", ""]
+    peer = _esc((gw or {}).get("peer") if isinstance(gw, dict) else None) \
+        or _esc(gw_cfg.get("peer") or "mysw-gw")
+    lines.append(f"Peer: {peer}")
+    if gw_cfg.get("enabled") is False:
+        lines.append("")
+        lines.append("Диагностика отключена в конфигурации.")
+        return _clamp("\n".join(lines))
+    if not isinstance(gw, dict) or gw.get("ok") is None:
+        lines.append("")
+        lines.append("🔍 Нет данных (UNKNOWN): CLI недоступен, нет ответов "
+                     "или команда не выполнена. Не считается ни здоровьем, "
+                     "ни аварией.")
+        return _clamp("\n".join(lines))
+    ok = gw.get("ok")
+    if ok is True:
+        mark = "🟢"
+    elif ok is False:
+        mark = "🔴"
+    else:
+        mark = "🔍"
+    lat = gw.get("latency_ms")
+    lat_min = gw.get("min_latency_ms")
+    lat_max = gw.get("max_latency_ms")
+    loss = gw.get("loss_pct")
+    warn_lat = gw_cfg.get("latency_warn_ms")
+    crit_lat = gw_cfg.get("latency_crit_ms")
+    warn_loss = gw_cfg.get("loss_warn_pct")
+    crit_loss = gw_cfg.get("loss_crit_pct")
+    if isinstance(lat, (int, float)):
+        lat_mark = "🟢"
+        if isinstance(crit_lat, (int, float)) and lat >= float(crit_lat):
+            lat_mark = "🔴"
+        elif isinstance(warn_lat, (int, float)) and lat >= float(warn_lat):
+            lat_mark = "🟡"
+        rng = ""
+        if isinstance(lat_min, (int, float)) and isinstance(lat_max, (int, float)) \
+                and lat_min != lat_max:
+            rng = f" (min {lat_min} / max {lat_max} ms)"
+        lines.append(f"{mark} Задержка: {lat} ms{rng}")
+    else:
+        lines.append("🔍 Задержка: нет данных")
+    if isinstance(loss, (int, float)):
+        loss_mark = "🟢"
+        if isinstance(crit_loss, (int, float)) and loss >= float(crit_loss):
+            loss_mark = "🔴"
+        elif isinstance(warn_loss, (int, float)) and loss >= float(warn_loss):
+            loss_mark = "🟡"
+        lines.append(f"{loss_mark} Потери: {loss}%")
+    path = gw.get("path")
+    path_label = {"direct": "direct", "derp": "DERP relay"}.get(path)
+    if path_label:
+        lines.append(f"Путь: {path_label}")
+    replies = gw.get("replies")
+    attempts = gw.get("attempts")
+    if isinstance(replies, int) and isinstance(attempts, int):
+        lines.append(f"Ответы: {replies}/{attempts}")
+    if gw.get("error"):
+        lines.append(f"Ошибка: {_esc(gw['error'])}")
+    lines.append("")
+    lines.append("_Read-only проверка; UNKNOWN не считается аварией._")
+    return _clamp("\n".join(lines))
+
+
 def netc_kb_rows() -> List[List[Any]]:
     """Network Center inline keyboard rows: (text, callback_data) tuples.
 
@@ -405,6 +474,7 @@ def netc_kb_rows() -> List[List[Any]]:
         [("🔍 Проверить сеть", "netc:check")],
         [("🔌 Интерфейсы", "netc:iface"), ("🧭 Маршруты", "netc:routes")],
         [("🌐 DNS", "netc:dns"), ("🔐 Tailscale", "netc:ts")],
+        [("🌉 Gateway", "netc:gw")],
         [("🛰 VPN", "netc:vpn"), ("☁️ Cloud.ru", "netc:cloud")],
         [("🐳 Docker сети", "netc:dnet"), ("🗺 Топология", "netc:topo")],
         [("📈 Трафик", "netc:net")],

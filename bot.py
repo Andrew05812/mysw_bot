@@ -2844,6 +2844,37 @@ def _netc_tailscale_safe():
     return out
 
 
+_GW_PEER_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,252})[a-zA-Z0-9]$")
+
+
+def _netc_gateway_ping(gw_cfg):
+    """Read-only `tailscale ping` to the gateway peer (3.7.1 section 4).
+
+    Bounded attempts; peer re-validated here so the config value stays DATA
+    even if the file was hand-edited. Missing CLI, SSH error or empty output
+    yields an UNKNOWN summary (ok=None) - never 0 ms / 0% loss.
+    Blocking (host SSH): call via asyncio.to_thread.
+    """
+    gw_cfg = gw_cfg or {}
+    peer = str(gw_cfg.get("peer") or "mysw-gw")
+    if not _GW_PEER_RE.match(peer):
+        peer = "mysw-gw"
+    try:
+        attempts = int(gw_cfg.get("attempts", 3))
+    except (TypeError, ValueError):
+        attempts = 3
+    attempts = max(2, min(8, attempts))
+    try:
+        timeout = float(gw_cfg.get("timeout_sec", 15.0))
+    except (TypeError, ValueError):
+        timeout = 15.0
+    timeout = max(5.0, min(60.0, timeout))
+    raw = host_run(
+        f"timeout {int(timeout)} tailscale ping -c {attempts} {peer}",
+        timeout=int(timeout) + 10)
+    return network_diagnostics.summarize_tailscale_ping(raw, peer, attempts)
+
+
 def _netc_dns_info():
     """resolv.conf + resolvectl parsed; returns (rc, link_dns, servers[:3])."""
     conf = host_run("cat /etc/resolv.conf", timeout=10) or ""
@@ -4449,6 +4480,10 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "ts":
             ts = await asyncio.to_thread(_netc_tailscale_safe)
             text = network_ui.render_tailscale(ts)
+        elif action == "gw":
+            gw_cfg = cfg.get("tailscale_gateway") or {}
+            gw = await asyncio.to_thread(_netc_gateway_ping, gw_cfg)
+            text = network_ui.render_gateway(gw, gw_cfg)
         elif action == "vpn":
             snap = await asyncio.to_thread(_netc_snapshot)
             ts = await asyncio.to_thread(_netc_tailscale_safe)
@@ -5238,9 +5273,11 @@ async def netc_alerts_job(context: ContextTypes.DEFAULT_TYPE):
     try:
         engine = get_alert_engine()
         cfg = await asyncio.to_thread(network_config.load_network_config, DATA_DIR)
-        snap, tailscale = await asyncio.gather(
+        gw_cfg = cfg.get("tailscale_gateway") or {}
+        snap, tailscale, gw_summary = await asyncio.gather(
             asyncio.to_thread(_netc_snapshot),
             asyncio.to_thread(_netc_tailscale_safe),
+            asyncio.to_thread(_netc_gateway_ping, gw_cfg),
         )
         try:
             _rc, _links, servers = await asyncio.to_thread(_netc_dns_info)
@@ -5263,7 +5300,8 @@ async def netc_alerts_job(context: ContextTypes.DEFAULT_TYPE):
             tailscale=tailscale,
             critical_cfg=cfg.get("critical") or {},
             counters_prev=_netc_alert_counters_prev,
-            counters_curr=counters)
+            counters_curr=counters,
+            gw_summary=gw_summary, gw_cfg=gw_cfg)
         if counters:
             _netc_alert_counters_prev = counters
         ts_now = int(time.time())

@@ -38,6 +38,7 @@ NET_ALERT_RULES = (
     "net_phys_down",
     "net_tailscale",
     "net_cloud_peer",
+    "net_ts_gateway",
     "net_probe_failures",
     "net_iface_errors",
 )
@@ -179,6 +180,38 @@ def net_cloud_peer_obs(tailscale: Any, critical_cfg: Any) -> Optional[bool]:
     return True
 
 
+def net_ts_gateway_obs(gw_summary: Any, gw_cfg: Any) -> Optional[bool]:
+    """Health of the tailscale gateway peer (3.7.1 section 4).
+
+    UNKNOWN-safe by construction: a missing summary, ok=None (CLI missing,
+    no replies without evidence) or absent metrics -> None. The engine then
+    preserves state instead of opening or recovering an incident.
+
+    True  : replies received and latency/loss below warn thresholds
+            (warn-level degradation is informational in the UI, not an alert);
+    False : no reply (positive evidence) or latency/loss at/above the crit
+            thresholds. confirm=2 in the engine suppresses flapping.
+    """
+    if not isinstance(gw_cfg, dict) or gw_cfg.get("enabled") is False:
+        return None
+    if not isinstance(gw_summary, dict):
+        return None
+    ok = gw_summary.get("ok")
+    if ok is None:
+        return None  # UNKNOWN never triggers fault or recovery
+    if ok is False:
+        return False
+    latency = gw_summary.get("latency_ms")
+    loss = gw_summary.get("loss_pct")
+    if not isinstance(latency, (int, float)) or not isinstance(loss, (int, float)):
+        return None
+    crit_lat = gw_cfg.get("latency_crit_ms", 500.0)
+    crit_loss = gw_cfg.get("loss_crit_pct", 50.0)
+    if latency >= float(crit_lat) or loss >= float(crit_loss):
+        return False
+    return True
+
+
 def net_probe_failures_obs(verdict: Any, probes: Any) -> Optional[int]:
     """Count of distinct targets whose probes all failed.
 
@@ -240,7 +273,8 @@ def observations(verdict: Any = None, probes: Any = None,
                  interfaces: Any = None, routes: Any = None,
                  tailscale: Any = None, critical_cfg: Any = None,
                  counters_prev: Any = None,
-                 counters_curr: Any = None) -> Dict[str, Optional[Any]]:
+                 counters_curr: Any = None,
+                 gw_summary: Any = None, gw_cfg: Any = None) -> Dict[str, Optional[Any]]:
     """Build one observation per network rule. None = UNKNOWN everywhere."""
     return {
         "net_internet": net_internet_obs(verdict),
@@ -250,6 +284,7 @@ def observations(verdict: Any = None, probes: Any = None,
         "net_phys_down": net_phys_down_obs(interfaces),
         "net_tailscale": net_tailscale_obs(tailscale),
         "net_cloud_peer": net_cloud_peer_obs(tailscale, critical_cfg),
+        "net_ts_gateway": net_ts_gateway_obs(gw_summary, gw_cfg),
         "net_probe_failures": net_probe_failures_obs(verdict, probes),
         "net_iface_errors": net_iface_errors_obs(interfaces, counters_prev, counters_curr),
     }

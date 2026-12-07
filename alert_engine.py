@@ -48,6 +48,9 @@ DEFAULT_ALERT_CONFIG = {
         "net_phys_down": {"enabled": True, "confirm": 2, "cooldown_sec": 3600},
         "net_tailscale": {"enabled": True, "confirm": 2, "cooldown_sec": 1800},
         "net_cloud_peer": {"enabled": True, "confirm": 2, "cooldown_sec": 3600},
+        # 3.7.1: tailscale ping to the gateway peer. True = replies within
+        # configured latency/loss thresholds; UNKNOWN observation is skipped.
+        "net_ts_gateway": {"enabled": True, "confirm": 2, "cooldown_sec": 1800},
         # Numeric: value = observation, warn/crit thresholds with hysteresis.
         "net_probe_failures": {"enabled": True, "warn": 1, "crit": 2,
                                "recover": 0, "confirm": 2, "cooldown_sec": 1800},
@@ -60,7 +63,7 @@ DEFAULT_ALERT_CONFIG = {
 BOOL_HEALTH_RULES = (
     "internet", "telegram_api", "docker_api", "service_down",
     "net_internet", "net_dns", "net_gateway", "net_default_route",
-    "net_phys_down", "net_tailscale", "net_cloud_peer",
+    "net_phys_down", "net_tailscale", "net_cloud_peer", "net_ts_gateway",
 )
 
 MAX_INCIDENTS = 200

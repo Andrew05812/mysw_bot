@@ -42,6 +42,21 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "latency_crit_ms": 800.0,
         "min_https_ok": 1,
     },
+    # 3.7.1 gateway diagnostics (tailscale ping to the gateway peer).
+    # Threshold rationale: DERP relay measured 102-135 ms (2026-12-06);
+    # warn 200 ms tolerates normal DERP jitter, crit 500 ms means a real
+    # degradation. Attempts are bounded (2-8) so one tick stays cheap.
+    # UNKNOWN (CLI missing / no replies) never maps to 0 ms or 0% loss.
+    "tailscale_gateway": {
+        "enabled": True,
+        "peer": "mysw-gw",
+        "timeout_sec": 15.0,
+        "attempts": 3,
+        "latency_warn_ms": 200.0,
+        "latency_crit_ms": 500.0,
+        "loss_warn_pct": 20.0,
+        "loss_crit_pct": 50.0,
+    },
     "critical": {
         "interfaces": ["wlp3s0"],
         "tailscale_peers": ["mysw-gw"],
@@ -142,6 +157,18 @@ def validate_config(raw: Any) -> Dict[str, Any]:
     cfg["connectivity"]["latency_warn_ms"] = _num(conn.get("latency_warn_ms"), 150.0, 10.0, 10000.0)
     cfg["connectivity"]["latency_crit_ms"] = _num(conn.get("latency_crit_ms"), 800.0, 50.0, 30000.0)
     cfg["connectivity"]["min_https_ok"] = _int_in(conn.get("min_https_ok"), 1, 1, 5)
+
+    gw = raw.get("tailscale_gateway") if isinstance(raw.get("tailscale_gateway"), dict) else {}
+    cfg["tailscale_gateway"]["enabled"] = _bool(gw.get("enabled"), True)
+    peer = gw.get("peer")
+    if _safe_hostname(peer):
+        cfg["tailscale_gateway"]["peer"] = peer
+    cfg["tailscale_gateway"]["timeout_sec"] = _num(gw.get("timeout_sec"), 15.0, 3.0, 60.0)
+    cfg["tailscale_gateway"]["attempts"] = _int_in(gw.get("attempts"), 3, 2, 8)
+    cfg["tailscale_gateway"]["latency_warn_ms"] = _num(gw.get("latency_warn_ms"), 200.0, 10.0, 10000.0)
+    cfg["tailscale_gateway"]["latency_crit_ms"] = _num(gw.get("latency_crit_ms"), 500.0, 50.0, 30000.0)
+    cfg["tailscale_gateway"]["loss_warn_pct"] = _num(gw.get("loss_warn_pct"), 20.0, 0.0, 100.0)
+    cfg["tailscale_gateway"]["loss_crit_pct"] = _num(gw.get("loss_crit_pct"), 50.0, 0.0, 100.0)
 
     crit = raw.get("critical") if isinstance(raw.get("critical"), dict) else {}
     ifaces = _safe_list(crit.get("interfaces"), _IFACE_RE, 8)

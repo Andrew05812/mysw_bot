@@ -12,6 +12,7 @@ All functions are pure/blocking - run them via asyncio.to_thread.
 """
 
 import concurrent.futures
+import re
 import socket
 import ssl
 import struct
@@ -156,6 +157,87 @@ def run_probes_batch(probe_cfg: Dict[str, Any],
             except Exception:
                 pass  # a failed probe must never break the batch
     return results
+
+
+# ---- Tailscale gateway diagnostics (spec 3.7.1 section 4) ------------------
+# Pure parsers over `tailscale ping` text output. No host access here:
+# the blocking call lives in bot.py (host_run); these functions must stay
+# deterministic and testable offline. Honesty rule: no replies without
+# positive evidence => UNKNOWN (ok=None), never 0 ms / 0% loss.
+
+_TS_PONG_RE = re.compile(r"pong from .* in (\d+(?:\.\d+)?)\s*ms")
+_TS_NO_REPLY_RE = re.compile(r"is down or offline|no reply|failed to ping", re.IGNORECASE)
+_TS_TIMEOUT_RE = re.compile(r"timed? ?out", re.IGNORECASE)
+
+
+def parse_tailscale_ping_output(output: str) -> Dict[str, Any]:
+    """Parse `tailscale ping` stdout/stderr into per-reply evidence."""
+    out: Dict[str, Any] = {"replies": 0, "latencies_ms": [], "paths": [],
+                           "no_reply_evidence": False}
+    for line in str(output or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = _TS_PONG_RE.search(line)
+        if m and line.lower().startswith("pong from"):
+            try:
+                lat = float(m.group(1))
+            except ValueError:
+                continue
+            if not (0.0 <= lat <= 60000.0):
+                continue
+            out["replies"] += 1
+            out["latencies_ms"].append(lat)
+            out["paths"].append("derp" if "via derp(" in line.lower() else "direct")
+        elif _TS_NO_REPLY_RE.search(line):
+            out["no_reply_evidence"] = True
+    return out
+
+
+def summarize_tailscale_ping(output: str, peer: str, attempts: int) -> Dict[str, Any]:
+    """Build a gateway summary from raw ping output.
+
+    Returns: peer, ok (True/False/None), latency_ms/min/max (avg of replies,
+    None when no replies), loss_pct, attempts, replies, path (direct|derp|
+    unknown), error, ts. CLI-missing callers must pass output="" (-> UNKNOWN);
+    this function never turns "no data" into 0 ms or healthy.
+    """
+    attempts = max(1, int(attempts or 1))
+    stats = parse_tailscale_ping_output(output)
+    replies = stats["replies"]
+    lats = stats["latencies_ms"]
+    result: Dict[str, Any] = {
+        "peer": peer,
+        "attempts": attempts,
+        "replies": replies,
+        "latency_ms": None,
+        "min_latency_ms": None,
+        "max_latency_ms": None,
+        "loss_pct": None,
+        "path": "unknown",
+        "error": None,
+        "ts": _now(),
+    }
+    if replies:
+        result["latency_ms"] = round(sum(lats) / len(lats), 1)
+        result["min_latency_ms"] = round(min(lats), 1)
+        result["max_latency_ms"] = round(max(lats), 1)
+        result["loss_pct"] = round(100.0 * (attempts - replies) / attempts, 1)
+        if "derp" in stats["paths"] and "direct" not in stats["paths"]:
+            result["path"] = "derp"
+        elif "direct" in stats["paths"]:
+            result["path"] = "direct"  # mixed: prefer the better path
+    elif stats["no_reply_evidence"]:
+        # positive evidence the peer did not answer
+        result["ok"] = False
+        result["loss_pct"] = 100.0
+        result["error"] = "no reply from peer"
+    else:
+        # no output / nothing recognizable / CLI missing => UNKNOWN
+        result["ok"] = None
+    if result.get("ok") is None and replies:
+        result["ok"] = True
+    return result
 
 
 # Layered connectivity states (spec 3.7.0 section 3).
