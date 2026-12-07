@@ -5263,9 +5263,27 @@ async def monitor(context: ContextTypes.DEFAULT_TYPE):
 # path and ALERT_STATE_FILE persistence). Read-only checks only; no config or
 # network changes are ever performed here.
 _netc_alert_counters_prev = None
+# Re-entry guard (3.7.1 §6 item 2): if a tick outlives the 300s interval,
+# the next one is skipped instead of piling up.
+_netc_job_lock = asyncio.Lock()
+
+
+def _netc_none_on_error(value):
+    """gather(return_exceptions=True): an exception in one check degrades
+    only that check to None (UNKNOWN), never kills the whole tick (§6 item 4)."""
+    return None if isinstance(value, BaseException) else value
 
 
 async def netc_alerts_job(context: ContextTypes.DEFAULT_TYPE):
+    global _netc_alert_counters_prev
+    if _netc_job_lock.locked():
+        print("[netc_alerts] previous tick still running, skipping", flush=True)
+        return
+    async with _netc_job_lock:
+        await _netc_alerts_tick(context)
+
+
+async def _netc_alerts_tick(context: ContextTypes.DEFAULT_TYPE):
     global _netc_alert_counters_prev
     # Never return early here: data collection and alert-state
     # persistence must continue even before recipients exist.
@@ -5278,7 +5296,11 @@ async def netc_alerts_job(context: ContextTypes.DEFAULT_TYPE):
             asyncio.to_thread(_netc_snapshot),
             asyncio.to_thread(_netc_tailscale_safe),
             asyncio.to_thread(_netc_gateway_ping, gw_cfg),
+            return_exceptions=True,
         )
+        snap = _netc_none_on_error(snap)
+        tailscale = _netc_none_on_error(tailscale)
+        gw_summary = _netc_none_on_error(gw_summary)
         try:
             _rc, _links, servers = await asyncio.to_thread(_netc_dns_info)
         except Exception:

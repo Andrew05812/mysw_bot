@@ -18,7 +18,7 @@ import ssl
 import struct
 import time
 import random
-import urllib.request
+from urllib.parse import urlsplit
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -33,11 +33,15 @@ class ProbeResult:
     latency_ms: Optional[float] = None
     error: Optional[str] = None
     ts: Optional[float] = None
+    # Phased timing (3.7.1 §5): per-phase ms or None for phases not reached.
+    # Only https probes carry this; None means "no phase data", never 0 ms.
+    phases: Optional[Dict[str, Optional[float]]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "kind": self.kind, "target": self.target, "ok": self.ok,
             "latency_ms": self.latency_ms, "error": self.error, "ts": self.ts,
+            "phases": self.phases,
         }
 
 
@@ -59,20 +63,141 @@ def tcp_probe(host: str, port: int, timeout: float = 5.0) -> ProbeResult:
         return ProbeResult("tcp", target, ok=False, error=str(e)[:100], ts=_now())
 
 
+def _parse_https_target(url: str):
+    parts = urlsplit(url)
+    scheme = (parts.scheme or "https").lower()
+    host = parts.hostname or ""
+    port = parts.port or (443 if scheme == "https" else 80)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    return scheme, host, port, path
+
+
 def https_probe(url: str, timeout: float = 5.0) -> ProbeResult:
-    """HTTPS HEAD request with normal TLS verification."""
-    t0 = time.monotonic()
+    """Phased HTTPS probe: DNS -> TCP -> TLS -> HTTP HEAD (3.7.1 §5).
+
+    Each phase is timed separately so a slow total can be attributed to DNS,
+    TCP connect, TLS handshake or HTTP response instead of hiding behind one
+    combined timeout. Per-phase timeout applies to TCP/TLS/HTTP; DNS uses the
+    system resolver (socket.getaddrinfo has no timeout parameter). The total
+    is the honest sum - the probe timeout is NEVER raised to hide slowness.
+
+    Honesty rules:
+    - phases not reached stay None (never reported as 0 ms);
+    - error is prefixed with the failed phase and distinguishes "timeout"
+      from other exceptions;
+    - TLS verification stays on (ssl.create_default_context).
+    """
+    phases: Dict[str, Optional[float]] = {"dns_ms": None, "tcp_ms": None,
+                                          "tls_ms": None, "http_ms": None,
+                                          "total_ms": None}
     try:
-        req = urllib.request.Request(url, method="HEAD",
-                                     headers={"User-Agent": "mysw-bot-netcheck/1.0"})
-        ctx = ssl.create_default_context()
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            lat = (time.monotonic() - t0) * 1000.0
-            ok = 200 <= resp.status < 400
-            return ProbeResult("https", url, ok=ok, latency_ms=round(lat, 1),
-                               error=None if ok else f"status={resp.status}", ts=_now())
-    except Exception as e:
-        return ProbeResult("https", url, ok=False, error=f"{type(e).__name__}: {e}"[:100], ts=_now())
+        scheme, host, port, path = _parse_https_target(url)
+    except ValueError as e:
+        return ProbeResult("https", url, ok=False,
+                           error=f"url: {type(e).__name__}"[:100], ts=_now())
+    if not host or scheme not in ("http", "https"):
+        return ProbeResult("https", url, ok=False,
+                           error="unsupported url", ts=_now())
+
+    t_start = time.monotonic()
+
+    def elapsed_ms() -> float:
+        return round((time.monotonic() - t_start) * 1000.0, 1)
+
+    def fail(phase: str, err: str) -> ProbeResult:
+        phases["total_ms"] = elapsed_ms()
+        return ProbeResult("https", url, ok=False,
+                           error=f"{phase}: {err}"[:100], ts=_now(),
+                           phases=dict(phases))
+
+    # -- DNS (system resolver) --
+    try:
+        t = time.monotonic()
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        phases["dns_ms"] = round((time.monotonic() - t) * 1000.0, 1)
+    except OSError as e:  # gaierror and others
+        return fail("dns", str(e) or type(e).__name__)
+
+    # -- TCP connect (first address that works) --
+    sock = None
+    conn_err = "unreachable"
+    t = time.monotonic()
+    for family, stype, proto, _canon, addr in infos:
+        s = None
+        try:
+            s = socket.socket(family, stype, proto)
+            s.settimeout(timeout)
+            s.connect(addr)
+            sock = s
+            break
+        except OSError as e:
+            conn_err = ("timeout" if isinstance(e, socket.timeout)
+                        else str(e) or type(e).__name__)
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+    if sock is None:
+        return fail("tcp", conn_err)
+    phases["tcp_ms"] = round((time.monotonic() - t) * 1000.0, 1)
+
+    # -- TLS handshake (skipped for plain http targets) --
+    tls_sock = sock
+    if scheme == "https":
+        try:
+            t = time.monotonic()
+            ctx = ssl.create_default_context()
+            tls_sock = ctx.wrap_socket(sock, server_hostname=host)
+            phases["tls_ms"] = round((time.monotonic() - t) * 1000.0, 1)
+        except OSError as e:
+            # socket.timeout is an OSError; SSLError too
+            detail = ("timeout" if isinstance(e, socket.timeout)
+                      else type(e).__name__)
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return fail("tls", detail)
+
+    # -- HTTP HEAD --
+    status = None
+    try:
+        t = time.monotonic()
+        request = (f"HEAD {path} HTTP/1.1\r\nHost: {host}\r\n"
+                   "User-Agent: mysw-bot-netcheck/1.0\r\nAccept: */*\r\n"
+                   "Connection: close\r\n\r\n").encode("ascii")
+        tls_sock.sendall(request)
+        chunks = []
+        total = 0
+        while b"\r\n\r\n" not in b"".join(chunks) and total < 16384:
+            chunk = tls_sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        head = b"".join(chunks).split(b"\r\n", 1)[0].decode("latin-1", "replace")
+        parts = head.split()
+        phases["http_ms"] = round((time.monotonic() - t) * 1000.0, 1)
+        if len(parts) < 2 or not parts[1].isdigit():
+            return fail("http", "no status line")
+        status = int(parts[1])
+    except OSError as e:
+        return fail("http", "timeout" if isinstance(e, socket.timeout)
+                    else str(e) or type(e).__name__)
+    finally:
+        try:
+            tls_sock.close()
+        except OSError:
+            pass
+
+    ok = 200 <= status < 400
+    phases["total_ms"] = elapsed_ms()
+    return ProbeResult("https", url, ok=ok, latency_ms=phases["total_ms"],
+                       error=None if ok else f"status={status}",
+                       ts=_now(), phases=dict(phases))
 
 
 def _build_dns_query(tid: int, domain: str) -> bytes:

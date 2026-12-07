@@ -98,7 +98,28 @@ def _fmt_probe(p: Dict[str, Any]) -> str:
         tail = f" {p['latency_ms']:.0f} мс"
     elif p.get("error"):
         tail = f": {_esc(str(p.get('error'))[:60])}"
-    return f"{mark} {kind} {target}{tail}"
+    line = f"{mark} {kind} {target}{tail}"
+    return line + _fmt_phases(p)
+
+
+# Phase breakdown for https probes (3.7.1 §5): shows where the latency goes.
+# A phase that was not reached is rendered "?", never 0.
+_PHASE_ORDER = (("dns_ms", "dns"), ("tcp_ms", "tcp"),
+                ("tls_ms", "tls"), ("http_ms", "http"))
+
+
+def _fmt_phases(p: Dict[str, Any]) -> str:
+    phases = p.get("phases")
+    if str(p.get("kind")) != "https" or not isinstance(phases, dict):
+        return ""
+    if not any(v is not None for v in phases.values()):
+        return ""
+    bits = []
+    for key, short in _PHASE_ORDER:
+        v = phases.get(key)
+        bits.append(f"{short}:{v:.0f}" if isinstance(v, (int, float))
+                    else f"{short}:?")
+    return " [" + " ".join(bits) + "]"
 
 
 def render_connectivity(state: Optional[str] = None, detail: Optional[str] = None,
