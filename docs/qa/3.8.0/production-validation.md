@@ -2,25 +2,48 @@
 
 ## Статус деплоя
 
-**BLOCKED (внешний фактор).** Деплой 3.8.0 через
-`/usr/local/sbin/mybot-deploy` заблокирован интермиттентной
-недостижимостью Telegram API с сети сервера:
+**BLOCKED (внешний фактор, подтверждена диагностика 08.12.2026).**
+Деплой 3.8.0 через `/usr/local/sbin/mybot-deploy` блокируется
+внешним вмешательством на пути к Telegram; код и образ не при чём.
 
-- `api.telegram.org:443` → `errno 101 Network is unreachable`
-  (повторно проверено 07.12.2026 17:30–17:40 UTC).
-- Фазы «recovered/unavailable» циклами ~48 мин (наблюдение релиза).
-- Цикл 1 (`/tmp/mybot-deploy-retry.sh`, 10 попыток × 180 c,
-  лог `/tmp/mybot-deploy-retry.log`): 10/10 упали на smoke2
-  (`TimedOut`), исход «ALL ATTEMPTS FAILED» 07.12.2026 17:59 UTC.
-  Каждый падение — со штатным авто-rollback («Rollback container
+### Диагностика причины (08.12.2026 07:30–08:10 UTC)
+
+Стратификация проб с GMKtec (masked-проба Worker без раскрытия
+секретов, `/tmp/worker_probe.py`; curl-сравнение):
+
+| Цель | Результат |
+|---|---|
+| github.com, 1.1.1.1, www/api.cloudflare.com | TLS 200 — интернет исправен |
+| `api.telegram.org` DNS | резолвится (149.154.166.110) |
+| `api.telegram.org` TCP → IP | TimeoutError — прямой путь к Telegram заблокирован |
+| Worker `tg-bot-api-proxy...workers.dev` TCP | open ~173 ms |
+| Worker TLS-handshake | **обрывается после ~15 с**: `SSL_ERROR_SYSCALL` (curl) / `UNEXPECTED_EOF_WHILE_READING` (python) — именно это валит smoke2 |
+| `example.workers.dev` | обрыв мгновенно (000, ~0.1 c) — блокировка по SNI `*.workers.dev` |
+| apex `workers.dev` | 07.12 вечер: 301 за 0.2 с; 08.12 утро: обрыв 15.2 с — вмешательство адресное и интермиттентное |
+
+Вывод: прямой путь к Telegram IP заблокирован, а TLS к Worker-хостам
+`*.workers.dev` обрывается (SNI-уровень). Общий интернет при этом
+работает. Production-бот 3.7.x в тех же окнах теряет polling
+(`watchdog: polling_unavailable`) и периодически восстанавливается
+(окна ~12–85 мин) — деплой возможен в фазы доступности.
+
+### История retry-циклов (исчерпано 30/30 попыток)
+
+- Цикл 1 (`/tmp/mybot-deploy-retry.sh`, 10 × 180 c): 10/10 упали на
+  smoke2 (`TimedOut`), «ALL ATTEMPTS FAILED» 07.12 17:59 UTC.
+- Цикл 2 (`/tmp/mybot-deploy-retry2.sh`, 12 × 600 c): попытки 1–12
+  failed 07.12 18:03–19:58 UTC, «ALL ATTEMPTS FAILED» 20:08 UTC.
+- Цикл 3 (`/tmp/mybot-deploy-retry3.sh`, 8 × 900 c): попытки 1–8
+  failed 07.12 20:12–22:00 UTC, «ALL ATTEMPTS FAILED» 22:15 UTC.
+- Каждое падение — со штатным авто-rollback («Rollback container
   restored»); production-контейнер 3.7.x работал непрерывно.
-- Цикл 2 (`/tmp/mybot-deploy-retry2.sh`, 12 попыток × 600 c ≈ 2.2 ч,
-  лог `/tmp/mybot-deploy-retry2.log`) запущен после цикла 1 и
-  покрывает несколько полных фаз ~48 мин. Маркеры исхода:
-  «DEPLOY OK on attempt N» / «ALL ATTEMPTS FAILED».
-  После успеха — выполнять чеклист ниже.
-- Маршрутизацию/DNS/MTU/Tailscale не меняли (запрет §13). Действие по
-  спеке: задокументировать и дождаться фазы восстановления сети.
+- Маркеры будущего цикла: «DEPLOY OK on attempt N» /
+  «ALL ATTEMPTS FAILED». После успеха — выполнять чеклист ниже.
+- Проверка живости пути перед запуском цикла (не трогает секреты):
+  `python3 /tmp/worker_probe.py` — при `STATUS: 200` окно открыто.
+- Маршрутизацию/DNS/MTU/Tailscale/Xray не меняли (запрет §13).
+  Действие по спеке: задокументировать и дождаться фазы
+  восстановления сети.
 
 Production до деплоя: контейнер `mybot` (образ 3.7.x), работает,
 данные в `/home/adelf/.local/share/mybot/data` не тронуты.

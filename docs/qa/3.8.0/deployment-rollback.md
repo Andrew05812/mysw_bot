@@ -41,12 +41,14 @@ set -Eeuo pipefail
    (commit c6bffb4) + нормализация прав рабочего дерева.
 2. **Dirty tree после ручного chmod**: `git checkout -- .` вернул дерево
    к индексу (core.fileMode=true; bot.py 755, остальные 644).
-3. **TimedOut в smoke2**: интермиттентная недостижимость Telegram API с
-   сети сервера (не баг кода). Меры: retry-цикл 1
-   `/tmp/mybot-deploy-retry.sh` (10 × 180 c — все 10 упали,
-   «ALL ATTEMPTS FAILED» 17:59 UTC) и retry-цикл 2
-   `/tmp/mybot-deploy-retry2.sh` (12 × 600 c, покрывает несколько фаз
-   ~48 мин). Итог — в `production-validation.md`.
+3. **TimedOut в smoke2**: не баг кода. Диагностика 08.12.2026:
+   блокировка TCP к Telegram IP + обрыв TLS-handshake к
+   `*.workers.dev` после ~15 с (SSL_ERROR_SYSCALL), при исправном
+   общем интернете (github/cloudflare TLS 200). Меры: три retry-цикла
+   (30 попыток суммарно, 07.12 17:25–22:15 UTC — все упали, каждый
+   раз штатный авто-rollback). Итог и таблица проб —
+   в `production-validation.md`. Перед новым циклом проверять окно:
+   `python3 /tmp/worker_probe.py` (ожидание `STATUS: 200`).
 
 ## Rollback
 
