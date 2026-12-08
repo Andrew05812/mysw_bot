@@ -5902,6 +5902,7 @@ if __name__ == "__main__":
     worker_headers = {
         "X-Worker-Api-Key": worker_api_key
     }
+    worker_headers["User-Agent"] = "mysw-telegram-bot/1.0"
 
     # Обычные запросы Bot API и работа с файлами.
     telegram_request = HTTPXRequest(
