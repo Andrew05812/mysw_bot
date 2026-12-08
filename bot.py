@@ -28,6 +28,7 @@ import alerts_ui
 import security_ui
 import network_collector
 import network_config
+import network_store
 import network_diagnostics
 import network_ui
 import network_topology
@@ -362,6 +363,17 @@ def get_security_store():
         if ACCESS_PASSWORD:
             _security_store.bootstrap_env_password(ACCESS_PASSWORD)
     return _security_store
+
+_net_store = None
+
+def get_net_store():
+    """Lazy probe-history store (3.8.1 §5). Shares metrics.db like the
+    security store — no second database file."""
+    global _net_store
+    if _net_store is None:
+        ensure_data_dir()
+        _net_store = network_store.NetworkStore(METRICS_DB_FILE)
+    return _net_store
 
 ALERT_CONFIG_FILE = os.path.join(DATA_DIR, "alert_config.json")
 ALERT_STATE_FILE = os.path.join(DATA_DIR, "alert_state.json")
@@ -3037,35 +3049,63 @@ def _netc_tailscale_safe():
     return out
 
 
-_GW_PEER_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,252})[a-zA-Z0-9]$")
+# Gateway reliability series (3.8.1 section 4). Parallel-run protection:
+# a button press during a scheduled tick must not start a second series
+# (two concurrent tailscale ping loops would distort timings and double
+# host load). A busy call returns an honest UNKNOWN busy summary instead
+# of queueing.
+_netc_gw_series_lock = asyncio.Lock()
 
 
-def _netc_gateway_ping(gw_cfg):
-    """Read-only `tailscale ping` to the gateway peer (3.7.1 section 4).
+def _netc_host_cmd(command: str, timeout_sec: int) -> str:
+    """Host adapter injected into the series runner (tests fake this)."""
+    return host_run(command, timeout=timeout_sec) or ""
 
-    Bounded attempts; peer re-validated here so the config value stays DATA
-    even if the file was hand-edited. Missing CLI, SSH error or empty output
-    yields an UNKNOWN summary (ok=None) - never 0 ms / 0% loss.
-    Blocking (host SSH): call via asyncio.to_thread.
+
+async def _netc_gateway_series(gw_cfg):
+    """Run the gateway reliability series (blocking SSH inside a thread).
+
+    Returns the series summary dict from network_diagnostics. The runner
+    re-validates the peer, clamps all parameters and enforces the series
+    wall-clock cap; UNKNOWN (ok=None) is never reported as 0 ms / 0% loss.
     """
     gw_cfg = gw_cfg or {}
-    peer = str(gw_cfg.get("peer") or "mysw-gw")
-    if not _GW_PEER_RE.match(peer):
-        peer = "mysw-gw"
+    peer = str(gw_cfg.get("peer") or "mysw-gw")[:64]
+    if _netc_gw_series_lock.locked():
+        return {"peer": peer, "ok": None, "error": "probe already running",
+                "status": "unknown", "attempts": 0, "attempts_done": 0,
+                "replies": 0, "failures": 0, "unknown": 0,
+                "latency_ms": None, "loss_pct": None, "path": "unknown",
+                "complete": False}
+    async with _netc_gw_series_lock:
+        return await asyncio.to_thread(
+            network_diagnostics.run_gateway_ping_series,
+            peer, gw_cfg, _netc_host_cmd)
+
+
+_netc_prune_counter = {"n": 0}
+
+
+async def _netc_save_gateway_summary(gw_summary, cfg):
+    """Persist one gateway series to SQLite history (3.8.1 §5).
+
+    Best-effort: a storage failure is printed and swallowed so neither the
+    UI dispatch nor the alerts tick can crash. Only real measurements are
+    stored (busy-summaries carry no attempts_detail). Retention prunes once
+    per ~12 saves (≈1 h at the 300 s tick).
+    """
+    if not isinstance(gw_summary, dict) or not gw_summary.get("attempts_detail"):
+        return
     try:
-        attempts = int(gw_cfg.get("attempts", 3))
-    except (TypeError, ValueError):
-        attempts = 3
-    attempts = max(2, min(8, attempts))
-    try:
-        timeout = float(gw_cfg.get("timeout_sec", 15.0))
-    except (TypeError, ValueError):
-        timeout = 15.0
-    timeout = max(5.0, min(60.0, timeout))
-    raw = host_run(
-        f"timeout {int(timeout)} tailscale ping -c {attempts} {peer}",
-        timeout=int(timeout) + 10)
-    return network_diagnostics.summarize_tailscale_ping(raw, peer, attempts)
+        store = get_net_store()
+        await asyncio.to_thread(store.record_gateway_series, gw_summary)
+        _netc_prune_counter["n"] += 1
+        if _netc_prune_counter["n"] >= 12:
+            _netc_prune_counter["n"] = 0
+            days = (cfg or {}).get("history", {}).get("retention_days", 30)
+            await asyncio.to_thread(store.prune, None, days)
+    except Exception as e:
+        print(f"[netc_history] store error: {e}", flush=True)
 
 
 def _netc_dns_info():
@@ -3095,11 +3135,15 @@ def _netc_docker_networks():
     return nets or None
 
 
-def _netc_kb():
-    """Network Center inline keyboard from (text, data) tuples."""
+def _netc_kb(show30: bool = False):
+    """Network Center inline keyboard from (text, data) tuples.
+
+    show30 adds the "30 дней" history button — bot.py only sets it when the
+    store actually has data older than the 1h window (no dead buttons).
+    """
     return [[InlineKeyboardButton(label, callback_data=data)
              for label, data in row]
-            for row in network_ui.netc_kb_rows()]
+            for row in network_ui.netc_kb_rows(show_30d=show30)]
 
 
 async def netcenter_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5000,8 +5044,53 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text = network_ui.render_tailscale(ts)
         elif action == "gw":
             gw_cfg = cfg.get("tailscale_gateway") or {}
-            gw = await asyncio.to_thread(_netc_gateway_ping, gw_cfg)
+            gw = await _netc_gateway_series(gw_cfg)
+            await _netc_save_gateway_summary(gw, cfg)
             text = network_ui.render_gateway(gw, gw_cfg)
+        elif action in ("hist1", "hist24", "hist7", "hist30"):
+            # Network History (3.8.1 §6): pure reads from net_probe_series.
+            _periods = {"hist1": ("1 час", 3600), "hist24": ("24 часа", 86400),
+                        "hist7": ("7 дней", 7 * 86400),
+                        "hist30": ("30 дней", 30 * 86400)}
+            _label, _seconds = _periods[action]
+            gw_cfg = cfg.get("tailscale_gateway") or {}
+            peer = str(gw_cfg.get("peer") or "mysw-gw")[:64]
+            store = get_net_store()
+            now = int(time.time())
+            ts_from = now - _seconds
+            stats = await asyncio.to_thread(store.history_stats, peer, ts_from, now)
+            loss_pts, rtt_pts = [], []
+            if stats:
+                loss_pts = await asyncio.to_thread(
+                    store.downsampled, peer, ts_from, now, "loss_pct", 24)
+                rtt_pts = await asyncio.to_thread(
+                    store.downsampled, peer, ts_from, now, "avg_rtt_ms", 24)
+            latest = await asyncio.to_thread(store.latest, peer)
+            text = network_ui.render_history(stats, loss_pts, rtt_pts, _label,
+                                             peer=peer, latest_row=latest, now_ts=now)
+            # Show the 30d button only when older data actually exists.
+            old = await asyncio.to_thread(store.history_stats, peer,
+                                          now - 30 * 86400, now - 3600)
+            if old is not None:
+                kb = _netc_kb(show30=True)
+        elif action == "diag":
+            # Segment-by-segment diagnostics (3.8.1 §7). No new ping series
+            # here (a series can take minutes); only the latest saved one.
+            snap = await asyncio.to_thread(_netc_snapshot)
+            ts = await asyncio.to_thread(_netc_tailscale_safe)
+            try:
+                _rc, _links, servers = await asyncio.to_thread(_netc_dns_info)
+            except Exception:
+                servers = []
+            probes = await asyncio.to_thread(
+                network_diagnostics.run_probes_batch, probe_cfg, servers or None)
+            gw_cfg = cfg.get("tailscale_gateway") or {}
+            peer = str(gw_cfg.get("peer") or "mysw-gw")[:64]
+            gw_latest = await asyncio.to_thread(get_net_store().latest, peer)
+            text = network_ui.render_diag(
+                routes=snap["routes"] if snap else None,
+                probes=[p.to_dict() for p in probes], ts=ts,
+                gw_latest=gw_latest, gw_cfg=gw_cfg, now_ts=int(time.time()))
         elif action == "vpn":
             snap = await asyncio.to_thread(_netc_snapshot)
             ts = await asyncio.to_thread(_netc_tailscale_safe)
@@ -5810,15 +5899,26 @@ async def _netc_alerts_tick(context: ContextTypes.DEFAULT_TYPE):
         engine = get_alert_engine()
         cfg = await asyncio.to_thread(network_config.load_network_config, DATA_DIR)
         gw_cfg = cfg.get("tailscale_gateway") or {}
+        # net_ts_loss thresholds follow network_config (3.8.1 §8): the
+        # rule defaults are just fallbacks, the single source of truth for
+        # loss thresholds is tailscale_gateway.loss_warn_pct/loss_crit_pct.
+        _lrule = engine.rules.get("net_ts_loss")
+        if isinstance(_lrule, dict):
+            _lwarn = float(gw_cfg.get("loss_warn_pct", 20.0))
+            _lcrit = float(gw_cfg.get("loss_crit_pct", 50.0))
+            _lrule["warn"] = _lwarn
+            _lrule["crit"] = _lcrit
+            _lrule["recover"] = round(_lwarn / 2, 1)
         snap, tailscale, gw_summary = await asyncio.gather(
             asyncio.to_thread(_netc_snapshot),
             asyncio.to_thread(_netc_tailscale_safe),
-            asyncio.to_thread(_netc_gateway_ping, gw_cfg),
+            _netc_gateway_series(gw_cfg),
             return_exceptions=True,
         )
         snap = _netc_none_on_error(snap)
         tailscale = _netc_none_on_error(tailscale)
         gw_summary = _netc_none_on_error(gw_summary)
+        await _netc_save_gateway_summary(gw_summary, cfg)
         try:
             _rc, _links, servers = await asyncio.to_thread(_netc_dns_info)
         except Exception:
