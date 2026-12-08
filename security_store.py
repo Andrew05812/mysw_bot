@@ -329,7 +329,15 @@ class SecurityStore:
 
     def set_password(self, password: str, actor_id: int | None = None,
                      enforce_policy: bool = True) -> tuple[bool, str]:
-        """Hash and store the password. Plaintext never leaves this call frame."""
+        """Hash and store the password. Plaintext never leaves this call frame.
+
+        Password rotation revokes EVERY active session (all Telegram
+        accounts, including the initiator's) inside the SAME transaction as
+        the credential upsert (3.8.0 security fix): there is no window where
+        the new password is valid while old sessions survive, and a failed
+        transaction leaves no partially-rotated state. Every client — the
+        initiator included — must re-authenticate with the new password.
+        """
         if enforce_policy:
             ok, reason = validate_password(password)
             if not ok:
@@ -350,7 +358,13 @@ class SecurityStore:
                     "params=excluded.params, salt=excluded.salt, hash=excluded.hash, "
                     "updated_at=excluded.updated_at, updated_by=excluded.updated_by",
                     (json.dumps(params), salt, sqlite3.Binary(digest), now, now, actor_id))
-            self.audit("password_change", "ok", user_id=actor_id)
+                cur = conn.execute(
+                    "UPDATE auth_sessions SET revoked=1, revoked_at=? "
+                    "WHERE revoked=0",
+                    (now,))
+                revoked = max(cur.rowcount, 0)
+            self.audit("password_change", "ok", user_id=actor_id,
+                       detail=f"sessions_revoked={revoked}")
             return True, ""
         except sqlite3.DatabaseError:
             return False, "хранилище недоступно"

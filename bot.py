@@ -3378,10 +3378,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text(f"❌ Не удалось сменить пароль: {why}.")
                 append_audit(uid, "password_change", "fail", "store")
                 return
-            context.user_data.pop("chpw_state", None)
+            # 3.8.0 security fix: set_password атомарно отзывает ВСЕ сессии
+            # (все Telegram-аккаунты, включая инициатора). Текущая сессия
+            # тоже недействительна — требуется повторный вход через /start.
+            # Локальное состояние диалогов сбрасываем, чтобы не оставлять
+            # полу-активного состояния у инициатора.
+            context.user_data.clear()
+            _AUTH_CHALLENGES.pop(uid, None)
             append_audit(uid, "password_change", "ok")
             await update.message.reply_text(
-                "✅ Пароль изменён. Действует сразу, без перезапуска.", reply_markup=main_kb())
+                "✅ Пароль изменён. Все сессии отозваны — повторный вход "
+                "необходим на всех устройствах, включая это (/start).")
             return
 
     # Отменяем незавершённые операции файлового менеджера, если пользователь уходит в меню.
