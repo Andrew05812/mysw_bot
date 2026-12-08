@@ -318,3 +318,53 @@ def test_netc_kb_show_30d_adds_button():
     flat = _flat_callbacks(show30=True)
     assert "netc:hist30" in flat
     assert len(flat) == len(set(flat))  # no duplicates
+
+# ---- 3.9.0 DNS Diagnostics rendering (spec §5) --------------------------------
+
+def test_render_dns_diag_empty_is_unknown_not_ok():
+    for bad in (None, {}, [], "x"):
+        text = network_ui.render_dns_diag(bad)
+        assert "Нет данных" in text
+        assert "системный резолвер работает" not in text
+
+
+def test_render_dns_diag_full_shows_evidence():
+    diag = {
+        "servers": ["8.8.8.8", "fd7a:115c:a1e0::53"],
+        "domains": ["google.com"],
+        "checks": [
+            {"proto": "udp", "server": "8.8.8.8", "domain": "google.com",
+             "ok": True, "latency_ms": 12.3, "error": None},
+            {"proto": "udp", "server": "fd7a:115c:a1e0::53",
+             "domain": "google.com", "ok": False, "latency_ms": None,
+             "error": "address_family_unsupported"},
+        ],
+        "resolver": [{"domain": "google.com", "ok": True,
+                      "addresses": ["142.250.1.1"], "error": None}],
+        "summary": {"overall": "ok",
+                    "per_domain": {"google.com": "resolver_ok"},
+                    "detail": {"google.com": {"direct_errors": [
+                        "udp:address_family_unsupported"]}}},
+    }
+    text = network_ui.render_dns_diag(diag)
+    assert "8.8.8.8" in text and "fd7a:115c:a1e0::53" in text
+    assert "системный резолвер работает" in text
+    assert "Прямые запросы" in text
+    assert "address_family_unsupported" in text  # точный тип ошибки виден
+    assert len(text.encode("utf-8")) <= 4096
+
+
+def test_render_dns_diag_large_output_clamped():
+    diag = {
+        "servers": [f"10.0.0.{i}" for i in range(3)],
+        "domains": ["a.com", "b.com", "c.com", "d.com"],
+        "checks": [
+            {"proto": "udp", "server": f"10.0.0.1", "domain": "x" * 60,
+             "ok": False, "latency_ms": None, "error": "e" * 80}
+            for _ in range(200)
+        ],
+        "resolver": [],
+        "summary": {"overall": "unknown", "per_domain": {}, "detail": {}},
+    }
+    text = network_ui.render_dns_diag(diag)
+    assert len(text.encode("utf-8")) <= 4096

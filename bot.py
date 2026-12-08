@@ -26,6 +26,7 @@ import apps_registry
 import menu_ui
 import alerts_ui
 import security_ui
+import dns_probe
 import network_collector
 import network_config
 import network_store
@@ -34,6 +35,11 @@ import network_ui
 import network_topology
 import network_analytics
 import network_alerts
+import infra_model
+import infra_store
+import storage_ui
+import bot_health
+import action_registry
 from datetime import datetime, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
@@ -270,9 +276,11 @@ async def outbox_dispatch_once(context, limit=5):
 
 async def outbox_dispatch_job(context):
     """Scheduled dispatcher (every 30 s). Never crashes the app (§7/§13)."""
+    _JOB_REGISTRY.record_run("outbox_dispatch")
     try:
         await outbox_dispatch_once(context)
     except Exception as e:
+        _JOB_REGISTRY.record_run("outbox_dispatch", error=type(e).__name__)
         print(f"[outbox] dispatch error: {type(e).__name__}", flush=True)
 
 
@@ -374,6 +382,123 @@ def get_net_store():
         ensure_data_dir()
         _net_store = network_store.NetworkStore(METRICS_DB_FILE)
     return _net_store
+
+_infra_store = None
+
+def get_infra_store():
+    """Lazy 3.9.0 infra store (A2). Shares metrics.db — the legacy `samples`
+    table and all pre-3.9.0 data stay untouched (additive migration)."""
+    global _infra_store
+    if _infra_store is None:
+        ensure_data_dir()
+        _infra_store = infra_store.InfraStore(METRICS_DB_FILE)
+    return _infra_store
+
+
+def _record_incident_events(events: list) -> None:
+    """Bridge alert-engine events into the durable incident store (3.9.0 §7).
+
+    Best-effort: a storage failure must never break the alert tick - the
+    engine state + alert_state.json remain the fallback. No parallel alert
+    engine: same events, same engine, SQLite is only the durable timeline.
+    """
+    if not events:
+        return
+    try:
+        store = get_infra_store()
+        for ev in events:
+            store.incident_upsert(
+                str(ev.get("rule") or ""),
+                infra_store.InfraStore.incident_event_from_engine(ev))
+    except Exception as e:
+        print(f"[incidents] persist error: {type(e).__name__}: {e}", flush=True)
+
+# ---- Bot Health Center (3.9.0, A6) --------------------------------------
+_JOB_REGISTRY = bot_health.JobRegistry()
+_bot_health_state = {
+    "loop_lag_ms": None, "loop_lag_ts": None,
+    "sqlite": None, "sqlite_ts": None,
+}
+
+# ---- Ops Action Registry (3.9.0, §4/§13) ----------------------------------
+# Default-deny allowlist for container/service control. The allowlist file
+# sits next to the metrics DB; editing it on the host takes effect without
+# a restart (mtime-based reload).
+OPS_ALLOWLIST_FILE = os.path.join(DATA_DIR, "ops_allowlist.json")
+_ACTION_REGISTRY = action_registry.ActionRegistry(
+    action_registry.load_allowlist(OPS_ALLOWLIST_FILE))
+_ops_allowlist_mtime = None
+UNIT_NAME_RE = re.compile(r"[A-Za-z0-9@._-]{1,128}")
+
+
+def _refresh_ops_allowlist():
+    global _ops_allowlist_mtime
+    try:
+        mtime = os.path.getmtime(OPS_ALLOWLIST_FILE)
+    except OSError:
+        mtime = None
+    if mtime != _ops_allowlist_mtime:
+        _ops_allowlist_mtime = mtime
+        _ACTION_REGISTRY.set_allowlist(
+            action_registry.load_allowlist(OPS_ALLOWLIST_FILE))
+
+
+async def _ops_verify_container(name, action):
+    """Poll container state against EXPECTED_STATE; never assume success."""
+    expected = action_registry.EXPECTED_STATE.get(action)
+    state = "?"
+    for _ in range(10):
+        try:
+            state = docker_client.containers.get(name).status
+        except Exception:
+            state = "gone"
+        if state == expected:
+            return "ok"
+        await asyncio.sleep(1.0)
+    return f"state={state}"
+
+
+async def _ops_verify_service(unit, action):
+    """systemctl is-active verification loop (start->active, stop->inactive)."""
+    expected = action_registry.EXPECTED_STATE.get(action)
+    state = "?"
+    for _ in range(10):
+        out = await asyncio.to_thread(host_run, f"systemctl is-active {unit}")
+        out = (out or "").strip()
+        state = out.splitlines()[0] if out else "?"
+        if (expected == "active" and state == "active") or (
+                expected == "inactive" and state in ("inactive", "failed", "unknown")):
+            return "ok"
+        await asyncio.sleep(1.0)
+    return f"state={state}"
+
+
+def get_bot_health_state() -> dict:
+    """Latest bot_health_job readings; UI reads this (never fabricates)."""
+    return _bot_health_state
+
+
+async def bot_health_job(context: ContextTypes.DEFAULT_TYPE):
+    """30 s job: event-loop lag every tick, SQLite freshness every 5 min.
+
+    SQLite health runs on bot_health.sqlite_health's OWN connection - it does
+    not trust the store the bot normally uses (spec §9).
+    """
+    st = _bot_health_state
+    try:
+        lag = await bot_health.measure_loop_lag_ms()
+        st["loop_lag_ms"] = lag
+        st["loop_lag_ts"] = int(time.time())
+    except Exception:
+        pass
+    now = int(time.time())
+    if st["sqlite"] is None or now - (st["sqlite_ts"] or 0) >= bot_health.SQLITE_CHECK_INTERVAL_SEC:
+        try:
+            st["sqlite"] = await asyncio.to_thread(bot_health.sqlite_health, METRICS_DB_FILE, now)
+            st["sqlite_ts"] = now
+        except Exception:
+            st["sqlite"] = {"error": "check_failed"}
+
 
 ALERT_CONFIG_FILE = os.path.join(DATA_DIR, "alert_config.json")
 ALERT_STATE_FILE = os.path.join(DATA_DIR, "alert_state.json")
@@ -811,10 +936,13 @@ def host_collect_system_metrics(interval_seconds: float = 1.0) -> dict:
         f"HOST_INTERVAL={interval_seconds} python3 - <<'PY'\n"
         "import os, time, json, datetime, psutil, subprocess\n"
         "interval=float(os.environ.get('HOST_INTERVAL','1'))\n"
+        "t_start=time.monotonic()\n"
         "psutil.cpu_percent(None)  # prime\n"
+        "psutil.cpu_percent(None, percpu=True)  # prime per-core\n"
         "net0=psutil.net_io_counters()\n"
         "time.sleep(interval)\n"
         "cpu=psutil.cpu_percent(None)\n"
+        "cpu_per_core=psutil.cpu_percent(None, percpu=True)\n"
         "net1=psutil.net_io_counters()\n"
         "vm=psutil.virtual_memory()\n"
         "swap=psutil.swap_memory()\n"
@@ -878,9 +1006,70 @@ def host_collect_system_metrics(interval_seconds: float = 1.0) -> dict:
         "boot=datetime.datetime.fromtimestamp(psutil.boot_time())\n"
         "uptime_sec=(datetime.datetime.now()-boot).total_seconds()\n"
         "load=os.getloadavg()\n"
+        "boot_id=None\n"
+        "try:\n"
+        "    with open('/proc/sys/kernel/random/boot_id','r') as f:\n"
+        "        boot_id=f.read().strip()\n"
+        "except Exception:\n"
+        "    boot_id=None\n"
+        "temps=[]\n"
+        "try:\n"
+        "    import glob as _glob\n"
+        "    for zdir in sorted(_glob.glob('/sys/class/thermal/thermal_zone*')):\n"
+        "        ztype=None\n"
+        "        try:\n"
+        "            with open(zdir+'/type','r') as f:\n"
+        "                ztype=f.read().strip()\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        try:\n"
+        "            with open(zdir+'/temp','r') as f:\n"
+        "                tval=int(f.read().strip())/1000.0\n"
+        "            temps.append({'zone':os.path.basename(zdir),'type':ztype,'temp_c':tval})\n"
+        "        except Exception:\n"
+        "            continue\n"
+        "except Exception:\n"
+        "    temps=[]\n"
+        "mounts=[]\n"
+        "for p in psutil.disk_partitions(all=False):\n"
+        "    fstype=(p.fstype or '').lower()\n"
+        "    mnt=p.mountpoint or ''\n"
+        "    if fstype in ignored or mnt.startswith('/snap'):\n"
+        "        continue\n"
+        "    entry={'mount':mnt,'device':p.device,'fstype':fstype}\n"
+        "    try:\n"
+        "        du=psutil.disk_usage(mnt)\n"
+        "        entry['percent']=float(du.percent)\n"
+        "        entry['used_gb']=int(du.used//1024//1024//1024)\n"
+        "        entry['total_gb']=int(du.total//1024//1024//1024)\n"
+        "    except Exception:\n"
+        "        entry['error']='disk_usage_failed'\n"
+        "    try:\n"
+        "        st=os.statvfs(mnt)\n"
+        "        if st.f_files:\n"
+        "            used=st.f_files-st.f_ffree\n"
+        "            entry['inode_percent']=float(used*100.0/st.f_files)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    mounts.append(entry)\n"
+        "inode_root=None\n"
+        "try:\n"
+        "    st=os.statvfs('/')\n"
+        "    if st.f_files:\n"
+        "        used=st.f_files-st.f_ffree\n"
+        "        inode_root=float(used*100.0/st.f_files)\n"
+        "except Exception:\n"
+        "    inode_root=None\n"
+        "duration_sec=round(time.monotonic()-t_start,2)\n"
         "out={\n"
         "  'ok':True,\n"
         "  'cpu_percent':float(cpu),\n"
+        "  'cpu_per_core':[float(c) for c in cpu_per_core],\n"
+        "  'boot_id':boot_id,\n"
+        "  'temps':temps,\n"
+        "  'mounts':mounts,\n"
+        "  'inode_root_percent':inode_root,\n"
+        "  'duration_sec':duration_sec,\n"
         "  'cpu_count_logical':int(cpu_count_log) if cpu_count_log is not None else None,\n"
         "  'cpu_count_physical':int(cpu_count_phys) if cpu_count_phys is not None else None,\n"
         "  'cpu_freq_mhz':float(freq.current) if (freq and getattr(freq,'current',None) is not None) else None,\n"
@@ -888,6 +1077,7 @@ def host_collect_system_metrics(interval_seconds: float = 1.0) -> dict:
         "  'ram_used_mb':int(vm.used//1024//1024),\n"
         "  'ram_total_mb':int(vm.total//1024//1024),\n"
         "  'ram_percent':float(vm.percent),\n"
+        "  'ram_available_mb':int(vm.available//1024//1024),\n"
         "  'swap_used_mb':int(swap.used//1024//1024),\n"
         "  'swap_total_mb':int(swap.total//1024//1024),\n"
         "  'swap_percent':float(swap.percent),\n"
@@ -1259,13 +1449,19 @@ def get_container_detail(cid):
             f"🔌 Порты: `{ports_str}`\n"
         )
         keyboard = []
+        # 3.9.0 §4: control buttons appear ONLY for allowlisted targets,
+        # keyed by container NAME (never by raw id prefix). Default deny.
+        cname = c.name.lstrip("/")
         if c.status == "running":
-            keyboard.append([
-                InlineKeyboardButton("⏹ Стоп", callback_data=f"stop_{c.id[:12]}"),
-                InlineKeyboardButton("🔄 Рестарт", callback_data=f"restart_{c.id[:12]}")
-            ])
-        else:
-            keyboard.append([InlineKeyboardButton("▶️ Старт", callback_data=f"start_{c.id[:12]}")])
+            row = []
+            if _ACTION_REGISTRY.is_allowed(cname, "container.stop"):
+                row.append(InlineKeyboardButton("⏹ Стоп", callback_data=f"opsreq_c|stop|{cname}"))
+            if _ACTION_REGISTRY.is_allowed(cname, "container.restart"):
+                row.append(InlineKeyboardButton("🔄 Рестарт", callback_data=f"opsreq_c|restart|{cname}"))
+            if row:
+                keyboard.append(row)
+        elif _ACTION_REGISTRY.is_allowed(cname, "container.start"):
+            keyboard.append([InlineKeyboardButton("▶️ Старт", callback_data=f"opsreq_c|start|{cname}")])
         keyboard.append([
             InlineKeyboardButton("📋 Логи", callback_data=f"logs_{c.id[:12]}"),
             InlineKeyboardButton("◀️ Назад", callback_data="containers")
@@ -1286,9 +1482,15 @@ def get_services():
         emoji = "🟢" if active else "🔴"
         status_line = "active" if active else "inactive"
         text += f"{emoji} `{svc:<20}` {status_line}\n"
-        if not active:
+        # 3.9.0 §4: service control ONLY via ops allowlist (default deny —
+        # ssh/ufw/docker are read-only unless explicitly allowlisted).
+        if active and _ACTION_REGISTRY.is_allowed(svc, "service.stop"):
             keyboard.append([InlineKeyboardButton(
-                f"▶️ Старт {svc}", callback_data=f"svc_start_{svc}"
+                f"⏹ Стоп {svc}", callback_data=f"opsreq_s|stop|{svc}"
+            )])
+        if not active and _ACTION_REGISTRY.is_allowed(svc, "service.start"):
+            keyboard.append([InlineKeyboardButton(
+                f"▶️ Старт {svc}", callback_data=f"opsreq_s|start|{svc}"
             )])
     keyboard.append([InlineKeyboardButton("🔄 Обновить", callback_data="services")])
     return text, keyboard
@@ -2129,6 +2331,10 @@ def get_backup_menu_keyboard() -> list:
         [
             InlineKeyboardButton("✏️ Указать пути", callback_data="backup_set_paths_prompt"),
             InlineKeyboardButton("♻️ Retention", callback_data="backup_set_retention_prompt"),
+        ],
+        [
+            InlineKeyboardButton("📦 Инвентарь", callback_data="backup_inventory"),
+            InlineKeyboardButton("📊 Каталоги", callback_data="backup_dirs"),
         ],
         [InlineKeyboardButton("🔄 Обновить", callback_data="backup_menu")],
     ]
@@ -4821,6 +5027,48 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await edit(f"✅ Проверка архива прошла успешно:\n`{last}`", get_backup_menu_keyboard())
         else:
             await edit(f"❌ Проверка не прошла:\n`{sanitize_codeblock(str(vr.get('error'))[:1500])}`", get_backup_menu_keyboard())
+    elif d == "backup_inventory":
+        # 3.9.0 §6: honest backup inventory - NOT_CONFIGURED / MISSING_ROOT /
+        # UNKNOWN / EMPTY / real rows. No invented data, read-only commands.
+        root = (backup_config.get("backup_root") or "").strip()
+        root_exists = None
+        rows = []
+        probe = storage_ui.root_exists_cmd(root)
+        if probe:
+            out = await asyncio.to_thread(host_run, probe, 10)
+            if out.strip().endswith("YES"):
+                root_exists = True
+            elif out.strip().endswith("NO"):
+                root_exists = False
+            if root_exists:
+                inv_cmd = storage_ui.inventory_cmd(root)
+                if inv_cmd:
+                    inv_out = await asyncio.to_thread(host_run, inv_cmd, 30)
+                    if not inv_out.startswith("❌") and not inv_out.startswith("⏰"):
+                        rows = storage_ui.parse_inventory_output(inv_out)
+        status = storage_ui.inventory_status(root, root_exists)
+        text = storage_ui.render_backup_inventory(status, rows,
+                                                  now_ts=int(time.time()))
+        append_audit(q.from_user.id, "backup_inventory",
+                     "ok" if status["status"] != "UNKNOWN" else "fail",
+                     status["status"])
+        await edit(text, [[InlineKeyboardButton("◀️ Бэкапы", callback_data="backup_menu")]])
+    elif d == "backup_dirs":
+        # 3.9.0 §6: directory sizes over the FIXED allowlist only - never an
+        # unbounded FS scan. du is bounded by depth/filesystem and a timeout.
+        cmd = storage_ui.dir_usage_cmd(list(storage_ui.DIR_USAGE_ALLOWLIST))
+        if not cmd:
+            await edit(storage_ui.render_dir_usage([], error="allowlist пуст"),
+                       [[InlineKeyboardButton("◀️ Бэкапы", callback_data="backup_menu")]])
+        else:
+            await edit("📊 Считаю размеры каталогов...")
+            out = await asyncio.to_thread(host_run, cmd, storage_ui.DU_MAX_SECONDS)
+            if out.startswith("❌") or out.startswith("⏰"):
+                text = storage_ui.render_dir_usage([], error=out.strip()[:80])
+            else:
+                text = storage_ui.render_dir_usage(storage_ui.parse_du_output(out))
+            append_audit(q.from_user.id, "backup_dirs", "ok", "")
+            await edit(text, [[InlineKeyboardButton("◀️ Бэкапы", callback_data="backup_menu")]])
     elif d == "backup_set_paths_prompt":
         context.user_data["backup_paths_pending"] = True
         await edit(
@@ -4939,15 +5187,40 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif d == "ov_menu":
         await q.message.reply_text("🏠 Главное меню", reply_markup=main_kb())
 
-    elif d == "incidents":
+    elif d == "incidents" or d.startswith("inci_ack_"):
+        if d.startswith("inci_ack_"):
+            # Ack is a marker, NOT a recovery: the incident stays ACTIVE
+            # until the engine reports recovery (3.9.0 §7).
+            try:
+                iid = int(d.rsplit("_", 1)[1])
+            except (ValueError, IndexError):
+                iid = -1
+            acked = False
+            if iid > 0:
+                try:
+                    acked = await asyncio.to_thread(
+                        get_infra_store().incident_ack, iid, int(time.time()))
+                except Exception:
+                    acked = False
+            append_audit(q.from_user.id, "incident_ack",
+                         "ok" if acked else "fail", f"id={iid}")
         try:
             _engine = get_alert_engine()
             _active = _engine.active_incidents()
             _history = _engine.incidents(limit=30)
         except Exception:
             _active, _history = [], []
-        text = overview_ui.render_incidents(_active, _history, ALERT_RULE_LABELS)
-        await edit(text, _ov_buttons(overview_ui.incidents_kb_rows()))
+        try:
+            _store_rows = await asyncio.to_thread(
+                get_infra_store().recent_incidents, 10)
+        except Exception:
+            _store_rows = []
+        text = overview_ui.render_incidents(_active, _history, ALERT_RULE_LABELS,
+                                            _store_rows)
+        _rows = (overview_ui.incident_ack_kb_rows(
+            [r["id"] for r in _store_rows if r.get("status") == "ACTIVE"])
+            + overview_ui.incidents_kb_rows())
+        await edit(text, _ov_buttons(_rows))
 
     elif d == "alerts":
         text, rows = _alerts_screen()
@@ -5039,6 +5312,16 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text = network_ui.render_dns(
                 nameservers=_rc.get("nameservers"), link_dns=_links,
                 probes=[p.to_dict() for p in probes])
+        elif action == "dnsdiag":
+            # 3.9.0 DNS Diagnostics (spec §5): read-only, точные типы ошибок.
+            try:
+                _rc, _links, servers = await asyncio.to_thread(_netc_dns_info)
+            except Exception:
+                servers = []
+            domains = probe_cfg.get("dns_domains") or []
+            diag = await asyncio.to_thread(
+                dns_probe.dns_diagnostics, domains, servers or None, 3.0)
+            text = network_ui.render_dns_diag(diag)
         elif action == "ts":
             ts = await asyncio.to_thread(_netc_tailscale_safe)
             text = network_ui.render_tailscale(ts)
@@ -5266,15 +5549,83 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await edit("❌ Обновление отменено.")
         return
 
-    elif d.startswith("svc_start_"):
-        svc = d[10:]
-        if svc not in SERVICES:
-            await q.answer("Неизвестный сервис.", show_alert=True)
+    elif d.startswith("opsreq_"):
+        # 3.9.0 §4/§13: request -> one-time confirm token -> explicit confirm.
+        # Callback format: opsreq_<c|s>|<action>|<target>
+        _refresh_ops_allowlist()
+        # Callback format: opsreq_<c|s>|<action>|<target>  (kind glued to prefix)
+        parts = d.split("|", 2)
+        kind = parts[0][len("opsreq_"):] if len(parts) == 3 else ""
+        act = parts[1] if len(parts) == 3 else ""
+        target = parts[2] if len(parts) == 3 else ""
+        if (kind not in ("c", "s") or act not in ("start", "stop", "restart")
+                or (kind == "s" and act == "restart")):
+            await q.answer("Некорректный запрос.", show_alert=True)
             return
-        await asyncio.to_thread(host_run, f"sudo -n systemctl start {svc}")
-        await q.answer(f"▶️ {svc} запускается...", show_alert=True)
-        text, keyboard = await asyncio.to_thread(get_services)
-        await edit(text, keyboard)
+        if kind == "s" and not UNIT_NAME_RE.fullmatch(target):
+            await q.answer("Некорректная цель.", show_alert=True)
+            return
+        if not target:
+            await q.answer("Некорректная цель.", show_alert=True)
+            return
+        full_action = f"container.{act}" if kind == "c" else f"service.{act}"
+        try:
+            token = _ACTION_REGISTRY.request(q.from_user.id, target, full_action)
+        except action_registry.ActionDenied as e:
+            reasons = {"not_allowed": "Действие не разрешено.",
+                       "cooldown": f"Подождите {int(_ACTION_REGISTRY.remainingCooldown(target)) + 1} с.",
+                       "busy": "Для этой цели уже есть ожидающее подтверждение."}
+            await q.answer(reasons.get(e.reason, e.reason), show_alert=True)
+            return
+        await edit(
+            f"⚠️ Подтвердите действие *{full_action}* для `{target}`?",
+            [[
+                InlineKeyboardButton("✅ Подтвердить", callback_data=f"opsconf_{token}"),
+                InlineKeyboardButton("❌ Отмена", callback_data=f"opscancel|{kind}|{target}"),
+            ]],
+        )
+
+    elif d.startswith("opscancel|"):
+        parts = d.split("|", 2)
+        if len(parts) == 3 and parts[1] in ("c", "s"):
+            _ACTION_REGISTRY.release(parts[2], executed=False)
+        await edit("❌ Действие отменено.")
+
+    elif d.startswith("opsconf_"):
+        token = d[8:]
+        try:
+            spec = _ACTION_REGISTRY.confirm(q.from_user.id, token)
+        except action_registry.ActionDenied as e:
+            await q.answer(f"Подтверждение отклонено: {e.reason}", show_alert=True)
+            return
+        target, act = spec["target"], spec["action"]
+        ok, detail = False, "not_executed"
+        try:
+            if act.startswith("container."):
+                c = await asyncio.to_thread(docker_client.containers.get, target)
+                if act == "container.stop":
+                    await asyncio.to_thread(c.stop)
+                elif act == "container.start":
+                    await asyncio.to_thread(c.start)
+                elif act == "container.restart":
+                    await asyncio.to_thread(c.restart)
+                detail = await _ops_verify_container(target, act)
+            else:
+                if not UNIT_NAME_RE.fullmatch(target):
+                    detail = "bad_unit_name"
+                else:
+                    verb = "start" if act == "service.start" else "stop"
+                    await asyncio.to_thread(host_run, f"sudo -n systemctl {verb} {target}")
+                    detail = await _ops_verify_service(target, act)
+            ok = detail == "ok"
+        except Exception as e:
+            detail = f"exec_error:{type(e).__name__}"
+        _ACTION_REGISTRY.release(target, executed=ok)
+        append_audit(q.from_user.id, f"ops:{act}", "ok" if ok else "fail",
+                     f"target={target} verified={detail}")
+        emoji = "✅" if ok else "❌"
+        tail = "результат проверен" if ok else f"НЕ проверено: {detail}"
+        await edit(f"{emoji} `{act}` · `{target}` — {tail}")
 
     elif d in ("containers", "refresh_containers"):
         text, keyboard = await asyncio.to_thread(get_containers_text)
@@ -5285,35 +5636,9 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text, keyboard = await asyncio.to_thread(get_container_detail, d[6:])
         await edit(text, keyboard)
 
-    elif d.startswith("stop_"):
-        try:
-            c = await asyncio.to_thread(docker_client.containers.get, d[5:])
-            await asyncio.to_thread(c.stop)
-            await q.answer(f"⏹ {c.name} остановлен", show_alert=True)
-            text, keyboard = await asyncio.to_thread(get_containers_text)
-            await edit(text, keyboard)
-        except Exception as e:
-            await q.answer(f"❌ {e}", show_alert=True)
-
-    elif d.startswith("start_"):
-        try:
-            c = await asyncio.to_thread(docker_client.containers.get, d[6:])
-            await asyncio.to_thread(c.start)
-            await q.answer(f"▶️ {c.name} запущен", show_alert=True)
-            text, keyboard = await asyncio.to_thread(get_containers_text)
-            await edit(text, keyboard)
-        except Exception as e:
-            await q.answer(f"❌ {e}", show_alert=True)
-
-    elif d.startswith("restart_"):
-        try:
-            c = await asyncio.to_thread(docker_client.containers.get, d[8:])
-            await asyncio.to_thread(c.restart)
-            await q.answer(f"🔄 {c.name} перезапущен", show_alert=True)
-            text, keyboard = await asyncio.to_thread(get_container_detail, d[8:])
-            await edit(text, keyboard)
-        except Exception as e:
-            await q.answer(f"❌ {e}", show_alert=True)
+    # 3.9.0 §4: the old stop_/start_/restart_ ID-prefix handlers are gone;
+    # all container control goes through opsreq_/opsconf_ (allowlist +
+    # confirmation + verification + audit).
 
     elif d.startswith("logs_"):
         try:
@@ -5321,6 +5646,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logs = (await asyncio.to_thread(c.logs, tail=60)).decode("utf-8", errors="replace")
             if not logs.strip():
                 logs = "(логи пусты)"
+            logs = redact_sensitive_data(logs)
             logs = truncate_long_output(logs, max_total=3500, head_chars=1600, tail_chars=1700)
             await edit(
                 f"📋 *Логи: {c.name}*\n```\n{logs}\n```",
@@ -5723,6 +6049,7 @@ async def metrics_collect_job(context):
     Combines host metrics (single SSH call) with the running-container count.
     Missing sources are stored as NULL (skipped), never as fabricated zeros.
     """
+    _JOB_REGISTRY.record_run("metrics_collect")
     try:
         m = await asyncio.to_thread(host_collect_system_metrics, 0.5)
     except Exception:
@@ -5754,18 +6081,139 @@ async def metrics_collect_job(context):
                     pass
     if running is not None:
         values["containers_running"] = float(running)
+
+    # --- 3.9.0: new EAV metrics into infra_samples (additive; `samples` untouched)
+    ts = int(time.time())
+    if isinstance(m, dict) and m.get("ok"):
+        try:
+            rows = _build_infra_rows(m)
+            if rows:
+                await asyncio.to_thread(get_infra_store().record_infra, ts, rows)
+        except Exception:
+            pass
+
+    # --- 3.9.0: per-container stats into container_metrics (one cheap pass)
+    if docker_client is not None:
+        try:
+            crows = await asyncio.to_thread(_collect_container_metric_rows)
+            if crows:
+                await asyncio.to_thread(get_infra_store().record_containers, ts, crows)
+        except Exception:
+            pass
+
     if not values:
-        return
+        # Legacy `samples` has nothing, but new tables may still be filled.
+        if not (isinstance(m, dict) and m.get("ok")) and running is None:
+            return
     store = get_metrics_store()
     ok = await asyncio.to_thread(store.record, int(time.time()), values)
-    if ok:
-        _metrics_prune_counter["n"] += 1
-        if _metrics_prune_counter["n"] >= 12:  # ~hourly at 300s interval
-            _metrics_prune_counter["n"] = 0
-            await asyncio.to_thread(store.prune)
+    _metrics_prune_counter["n"] += 1
+    if _metrics_prune_counter["n"] >= 12:  # ~hourly at 300s interval
+        _metrics_prune_counter["n"] = 0
+        await asyncio.to_thread(store.prune)
+        try:
+            await asyncio.to_thread(get_infra_store().prune)
+        except Exception:
+            pass
+
+
+def _build_infra_rows(m: dict) -> list:
+    """Map extended host_collect_system_metrics output to infra_samples rows.
+
+    Row = (metric, value|None, unit, labels|None, error|None). Missing
+    sources produce NO row (never a zero); failed reads carry an error.
+    """
+    rows = []
+    for i, c in enumerate(m.get("cpu_per_core") or []):
+        try:
+            rows.append(("cpu_core", float(c), "%", f"core{i}", None))
+        except (TypeError, ValueError):
+            pass
+    inode = m.get("inode_root_percent")
+    if inode is not None:
+        rows.append(("inode_used_percent", float(inode), "%", "/", None))
+    for mnt in (m.get("mounts") or [])[:16]:
+        name = str(mnt.get("mount") or "")[:64]
+        if not name:
+            continue
+        if mnt.get("error"):
+            rows.append(("disk_mount_percent", None, "%", name, str(mnt["error"])))
+            continue
+        pct = mnt.get("percent")
+        if pct is not None:
+            rows.append(("disk_mount_percent", float(pct), "%", name, None))
+        ipct = mnt.get("inode_percent")
+        if ipct is not None:
+            rows.append(("inode_used_percent", float(ipct), "%", name, None))
+    freq = m.get("cpu_freq_mhz")
+    if freq is not None:
+        rows.append(("cpu_freq_mhz", float(freq), "MHz", None, None))
+    for z in (m.get("temps") or [])[:8]:
+        t = z.get("temp_c")
+        zone = str(z.get("type") or z.get("zone") or "zone")[:32]
+        if t is not None:
+            rows.append(("temp_zone_c", float(t), "C", zone, None))
+    ram_avail = m.get("ram_available_mb")
+    if ram_avail is not None:
+        rows.append(("ram_available_mb", float(ram_avail), "MB", None, None))
+    dur = m.get("duration_sec")
+    if dur is not None:
+        rows.append(("collect_duration_sec", float(dur), "s", None, None))
+    # Boot-id marker: one row per boot, value NULL - presence restarts history.
+    boot_id = m.get("boot_id")
+    if boot_id:
+        rows.append(("boot_id", None, "", str(boot_id)[:64], None))
+    return rows
+
+
+def _collect_container_metric_rows() -> list:
+    """One stats pass over running containers -> (container, metric, value).
+
+    Runs in a worker thread. Returns [] on any failure (honest UNKNOWN).
+    """
+    out = []
+    try:
+        containers = docker_client.containers.list(filters={"status": "running"})
+    except Exception:
+        return out
+    for c in containers[:25]:
+        name = (c.name or "?")[:64]
+        try:
+            st = c.stats(stream=False)
+            # CPU percent from the one-shot stats block.
+            cpu_pct = None
+            cs = st.get("cpu_stats") or {}
+            ps = st.get("precpu_stats") or {}
+            ccpu = (cs.get("cpu_usage") or {}).get("total_usage") or 0
+            pcpu = (ps.get("cpu_usage") or {}).get("total_usage") or 0
+            csyst = (cs.get("system_cpu_usage") or 0)
+            psyst = (ps.get("system_cpu_usage") or 0)
+            ncpu = cs.get("online_cpus") or cs.get("cpu_usage", {}).get("percpu_usage") and \
+                len(cs.get("cpu_usage", {}).get("percpu_usage") or []) or 1
+            dc = ccpu - pcpu
+            ds = csyst - psyst
+            if dc >= 0 and ds > 0 and ncpu:
+                cpu_pct = round(dc / ds * ncpu * 100.0, 1)
+            if cpu_pct is not None:
+                out.append((name, "cpu_percent", cpu_pct))
+            mem = st.get("memory_stats") or {}
+            usage = mem.get("usage")
+            if usage is not None:
+                out.append((name, "mem_usage_mb", round(usage / 1024 / 1024, 1)))
+        except Exception:
+            pass  # stats failure must not kill the batch; restart_count still counts
+        try:
+            attrs = c.attrs or {}
+            rc = (attrs.get("RestartCount"))
+            if rc is not None:
+                out.append((name, "restart_count", float(rc)))
+        except Exception:
+            pass
+    return out
 
 
 async def monitor(context: ContextTypes.DEFAULT_TYPE):
+    _JOB_REGISTRY.record_run("monitor")
     global alert_cooldown
     # Spec 3.8.0 §7: collection and alert-state persistence always run;
     # recipients come from authorized accounts (notify_recipients()), delivery
@@ -5808,6 +6256,7 @@ async def monitor(context: ContextTypes.DEFAULT_TYPE):
     if docker_client:
         pending_docker_alerts = []
         state_changed = False
+        exit_events = []
 
         with docker_event_lock:
             for container_id, item in docker_unexpected_exits.items():
@@ -5825,11 +6274,19 @@ async def monitor(context: ContextTypes.DEFAULT_TYPE):
                     f"💀 Самостоятельно завершился: `{name}`{details}"
                 )
                 engine.log_event("container_exit", 2, name, ts_now, "event", msg)
+                # §7: per-container incident (own source, not merged with
+                # other containers). Persisted outside the lock, below.
+                exit_events.append({
+                    "type": "alert", "rule": "container_exit", "level": 2,
+                    "value": name, "ts": ts_now,
+                    "source": f"container:{name[:20]}"})
                 item["notified"] = True
                 state_changed = True
 
         if state_changed:
             save_docker_event_state()
+        if exit_events:
+            await asyncio.to_thread(_record_incident_events, exit_events)
 
         alerts.extend(pending_docker_alerts)
 
@@ -5858,6 +6315,8 @@ async def monitor(context: ContextTypes.DEFAULT_TYPE):
             alerts.append(format_alert_event(ev))
     if engine_events:
         save_json_file(ALERT_STATE_FILE, engine.state)
+        # §7: durable incident timeline (SQLite), survives restarts.
+        await asyncio.to_thread(_record_incident_events, engine_events)
 
     if alerts:
         # Spec 3.7.1 §3: delivery targets are the explicit ADMIN_IDS
@@ -5882,6 +6341,7 @@ def _netc_none_on_error(value):
 
 
 async def netc_alerts_job(context: ContextTypes.DEFAULT_TYPE):
+    _JOB_REGISTRY.record_run("netc_alerts")
     global _netc_alert_counters_prev
     if _netc_job_lock.locked():
         print("[netc_alerts] previous tick still running, skipping", flush=True)
@@ -5951,6 +6411,8 @@ async def _netc_alerts_tick(context: ContextTypes.DEFAULT_TYPE):
         # Persist state on every tick (even with zero events) so the
         # job liveness is observable via the file mtime. Cheap.
         save_json_file(ALERT_STATE_FILE, engine.state)
+        # §7: network incidents go through the SAME durable incident store.
+        await asyncio.to_thread(_record_incident_events, events)
         alerts = [format_alert_event(ev) for ev in events if engine.notify(ev)]
         if not alerts:
             return
@@ -6075,6 +6537,7 @@ if __name__ == "__main__":
     app.job_queue.run_repeating(
         poll_watchdog, interval=POLL_WATCH_INTERVAL, first=45
     )
+    app.job_queue.run_repeating(bot_health_job, interval=30, first=25)
     write_heartbeat(True, "startup")
     start_heartbeat_watchdog()
 

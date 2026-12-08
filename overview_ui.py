@@ -298,8 +298,20 @@ def incidents_kb_rows() -> list[list[tuple[str, str]]]:
     return [[("◀️ Обзор", "overview")]]
 
 
-def render_incidents(active: list[str], history: list[dict], labels: dict | None = None) -> str:
-    """Alert incident screen: active incidents + recent history (newest first)."""
+def incident_ack_kb_rows(active_ids: list) -> list[list[tuple[str, str]]]:
+    """Ack buttons for ACTIVE incidents (3.9.0 §7). Ack is a marker, NOT a
+    recovery: the incident stays ACTIVE until the engine reports recovery.
+    Max 5 buttons so the screen stays usable on a phone."""
+    rows = []
+    for iid in list(active_ids)[:5]:
+        rows.append([(f"✅ Принять #{iid}", f"inci_ack_{iid}")])
+    return rows
+
+
+def render_incidents(active: list[str], history: list[dict], labels: dict | None = None,
+                     store_rows: list | None = None) -> str:
+    """Alert incident screen: active incidents + recent history (newest first)
+    + durable journal from the incident store (survives restarts, §7)."""
     labels = labels or {}
     lines = ["🚨 *Инциденты*", ""]
     if active:
@@ -321,4 +333,18 @@ def render_incidents(active: list[str], history: list[dict], labels: dict | None
             lines.append(f"  {mark} `{when}` {name}" + (f" — {inc.get('message')}" if inc.get("message") else ""))
     else:
         lines.append("Истории инцидентов пока нет.")
+    if store_rows:
+        import datetime as _dt
+        lines.append("")
+        lines.append("Журнал (постоянное хранилище):")
+        for r in store_rows[:8]:
+            status = r.get("status") or "UNKNOWN"
+            icon = {"ACTIVE": "🔥", "RESOLVED": "✅"}.get(status, "❔")
+            when = ""
+            if r.get("last_ts"):
+                when = _dt.datetime.fromtimestamp(r["last_ts"]).strftime("%d.%m %H:%M")
+            ack = " 🙋принят" if r.get("ack_ts") else ""
+            name = labels.get(r.get("rule", ""), r.get("rule", "?"))
+            sev = r.get("severity") or "?"
+            lines.append(f"  {icon} #{r.get('id')} `{when}` {name} — {sev}{ack}")
     return "\n".join(lines)

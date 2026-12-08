@@ -10,7 +10,7 @@ from overview_ui import (
     STATUS_OK, STATUS_WARN, STATUS_CRIT, STATUS_UNKNOWN,
     value_status, worst_status, fmt_uptime, fmt_bytes_per_sec, fmt_age,
     render_overview, overview_kb_rows, render_history, history_kb_rows,
-    render_incidents, METRIC_LABELS, SPANS,
+    render_incidents, incident_ack_kb_rows, METRIC_LABELS, SPANS,
 )
 
 FULL_METRICS = {
@@ -212,6 +212,50 @@ class TestIncidentsScreen:
         assert "🔥 CPU" in text
         assert "1700000000" not in text  # rendered as date, not raw ts
         assert "Последние события" in text
+
+
+    def test_store_journal_rendered(self):
+        rows = [{"id": 7, "rule": "cpu", "status": "ACTIVE", "severity": "CRITICAL",
+                 "last_ts": 1700000000, "ack_ts": None}]
+        text = render_incidents([], [], {"cpu": "CPU"}, rows)
+        assert "Журнал (постоянное хранилище)" in text
+        assert "#7" in text and "CRITICAL" in text and "🔥" in text
+        assert "принят" not in text
+
+    def test_store_journal_ack_and_resolved(self):
+        rows = [{"id": 3, "rule": "net_x", "status": "RESOLVED", "severity": "WARNING",
+                 "last_ts": 1700000000, "ack_ts": 1700000500}]
+        text = render_incidents([], [], None, rows)
+        assert "✅" in text and "🙋принят" in text
+        assert "net_x" in text  # missing label -> raw rule id
+
+    def test_store_journal_capped_at_8(self):
+        rows = [{"id": i, "rule": "r", "status": "ACTIVE", "severity": "WARNING",
+                 "last_ts": 1700000000} for i in range(20)]
+        text = render_incidents([], [], None, rows)
+        assert text.count("WARNING") == 8
+
+    def test_no_store_rows_no_journal_section(self):
+        text = render_incidents([], [])
+        assert "постоянное хранилище" not in text
+
+
+class TestIncidentAckKeyboard:
+    def test_button_per_active_id(self):
+        rows = incident_ack_kb_rows([1, 2])
+        assert len(rows) == 2
+        assert rows[0][0] == ("✅ Принять #1", "inci_ack_1")
+
+    def test_max_5_buttons(self):
+        rows = incident_ack_kb_rows(list(range(1, 11)))
+        assert len(rows) == 5
+
+    def test_empty_ids_no_rows(self):
+        assert incident_ack_kb_rows([]) == []
+
+    def test_callback_data_fits_telegram_limit(self):
+        for cb in [c for r in incident_ack_kb_rows([999999]) for _, c in r]:
+            assert len(cb.encode("utf-8")) <= 64
 
 
 class TestBuildOverviewData:

@@ -1,9 +1,14 @@
 """Docker panel tests: main-menu button, container list/detail, and the
-containers / cinfo_ / stop_ / start_ / restart_ / logs_ callbacks.
+containers / cinfo_ / logs_ / opsreq_ / opsconf_ / opscancel_ callbacks.
 
 No real Telegram, Docker daemon or SSH: bot.docker_client is replaced with
 fakes that mirror the docker SDK surface used by bot.py (containers.list,
 containers.get, container.stop/start/restart/logs, image.tags, image.short_id).
+
+3.9.0 §4/§13: the old ID-prefix stop_/start_/restart_ handlers are gone.
+Control is default-deny: buttons appear only for allowlisted targets (keyed
+by NAME), every action goes through request -> one-time confirm -> verified
+execution -> audit.
 """
 import asyncio
 
@@ -53,8 +58,10 @@ class FakeContainersNS:
         return list(self._all)
 
     def get(self, cid):
+        # docker SDK get() accepts both an id prefix and a full name; 3.9.0
+        # ops flow keys targets by NAME.
         for c in self._all:
-            if c.id.startswith(cid):
+            if c.id.startswith(cid) or c.name == cid or c.name.lstrip("/") == cid:
                 return c
         raise KeyError(f"No such container: {cid}")
 
@@ -96,6 +103,7 @@ class StubCallback:
         self.from_user = StubUser(uid)
         self.answers = []
         self.edits = []
+        self.last_markup = None
 
     async def answer(self, text=None, show_alert=False):
         self.answers.append((text, show_alert))
@@ -103,6 +111,7 @@ class StubCallback:
 
     async def edit_message_text(self, text, **kw):
         self.edits.append(text)
+        self.last_markup = kw.get("reply_markup")
         return True
 
 
@@ -147,8 +156,29 @@ def _iso(monkeypatch, client, admin=(1,)):
     bot._AUTH_CHALLENGES.clear()
 
 
+def _ops(monkeypatch, containers=None, services=None):
+    """Give the live registry an explicit allowlist for this test (default:
+    empty = read-only everywhere, per 3.9.0 §4)."""
+    import action_registry
+    reg = action_registry.ActionRegistry(
+        allowlist={"containers": containers or {}, "services": services or {}})
+    monkeypatch.setattr(bot, "_ACTION_REGISTRY", reg)
+    monkeypatch.setattr(bot, "_ops_allowlist_mtime", None)
+    return reg
+
+
 def _callbacks(keyboard):
     return {btn.callback_data for row in keyboard for btn in row}
+
+
+def _token_from(q):
+    """Extract the opsconf_ token from the confirm prompt's keyboard."""
+    assert q.last_markup is not None, "confirm prompt had no keyboard"
+    for row in q.last_markup.inline_keyboard:
+        for btn in row:
+            if btn.callback_data.startswith("opsconf_"):
+                return btn.callback_data[len("opsconf_"):]
+    raise AssertionError("no opsconf button in confirm prompt")
 
 
 # ---- unit: rendering helpers ----
@@ -198,23 +228,48 @@ def test_get_containers_text_untagged_image_falls_back_to_short_id(monkeypatch):
     assert "0123456789ab" in text  # short_id[:12] of the digest
 
 
-def test_get_container_detail_running_has_stop_restart_logs_back(monkeypatch):
+def test_get_container_detail_running_default_deny_no_control(monkeypatch):
+    """3.9.0 §4: without an allowlist entry there are NO control buttons."""
     c = FakeContainer("ddd444555566", "delta", "running")
     _iso(monkeypatch, FakeClient([c]))
+    _ops(monkeypatch)  # empty allowlist
     text, kb = bot.get_container_detail("ddd444555566")
     assert "delta" in text
     cbs = _callbacks(kb)
-    assert {"stop_ddd444555566", "restart_ddd444555566",
+    assert {"logs_ddd444555566", "containers"} == cbs
+    assert not any(cb.startswith("opsreq_") for cb in cbs)
+
+
+def test_get_container_detail_running_allowlisted_shows_opsreq(monkeypatch):
+    c = FakeContainer("ddd444555566", "delta", "running")
+    _iso(monkeypatch, FakeClient([c]))
+    _ops(monkeypatch, containers={"delta": ["start", "stop", "restart"]})
+    _, kb = bot.get_container_detail("ddd444555566")
+    cbs = _callbacks(kb)
+    assert {"opsreq_c|stop|delta", "opsreq_c|restart|delta",
             "logs_ddd444555566", "containers"} <= cbs
 
 
-def test_get_container_detail_stopped_has_start(monkeypatch):
+def test_get_container_detail_stopped_allowlisted_start_only(monkeypatch):
     c = FakeContainer("eee555666677", "eps", "exited")
     _iso(monkeypatch, FakeClient([c]))
+    _ops(monkeypatch, containers={"eps": ["start"]})
     _, kb = bot.get_container_detail("eee555666677")
     cbs = _callbacks(kb)
-    assert "start_eee555666677" in cbs
-    assert not any(cb.startswith("stop_") for cb in cbs)
+    assert "opsreq_c|start|eps" in cbs
+    assert not any(cb.startswith("opsreq_c|stop") or cb.startswith("opsreq_c|restart")
+                   for cb in cbs)
+
+
+def test_get_container_detail_mybot_never_controlled(monkeypatch):
+    """§4: mybot cannot be managed through its own interface, even if the
+    allowlist file lists it (FORBIDDEN_TARGETS in the registry)."""
+    c = FakeContainer("999000111222", "mybot", "running")
+    _iso(monkeypatch, FakeClient([c]))
+    _ops(monkeypatch, containers={"mybot": ["start", "stop", "restart"]})
+    _, kb = bot.get_container_detail("999000111222")
+    cbs = _callbacks(kb)
+    assert not any(cb.startswith("opsreq_") for cb in cbs)
 
 
 def test_get_container_detail_missing_returns_error_with_back(monkeypatch):
@@ -259,30 +314,176 @@ def test_callback_cinfo_shows_detail(monkeypatch):
     assert upd.callback_query.edits and "iota" in upd.callback_query.edits[0]
 
 
-def test_callback_stop_success(monkeypatch):
+# ---- 3.9.0 ops flow: opsreq_ -> opsconf_ / opscancel_ ----
+
+def test_callback_opsreq_default_deny(monkeypatch):
     c = FakeContainer("222333444555", "kappa")
-    client = FakeClient([c])
-    _iso(monkeypatch, client)
-    upd = StubUpdate(1, callback_data="stop_222333444555")
-    run(bot.callback(upd, StubContext()))
-    assert c.actions == ["stop"]
-    assert any(t and "остановлен" in t for t, _ in upd.callback_query.answers)
-
-
-def test_callback_start_and_restart_success(monkeypatch):
-    c = FakeContainer("333444555666", "lambda", "exited")
     _iso(monkeypatch, FakeClient([c]))
-    run(bot.callback(StubUpdate(1, callback_data="start_333444555666"), StubContext()))
-    run(bot.callback(StubUpdate(1, callback_data="restart_333444555666"), StubContext()))
-    assert c.actions == ["start", "restart"]
-
-
-def test_callback_action_api_error_alerts(monkeypatch):
-    _iso(monkeypatch, FakeClient([]))  # containers.get raises KeyError
-    upd = StubUpdate(1, callback_data="stop_nosuchid")
+    _ops(monkeypatch)  # nothing allowlisted
+    upd = StubUpdate(1, callback_data="opsreq_c|stop|kappa")
     run(bot.callback(upd, StubContext()))
-    texts = [t for t, _ in upd.callback_query.answers if t]
-    assert texts and texts[0].startswith("❌")
+    q = upd.callback_query
+    assert any(t == "Действие не разрешено." for t, _ in q.answers)
+    assert q.edits == []
+    assert c.actions == []
+
+
+def test_callback_opsreq_malformed_rejected(monkeypatch):
+    _iso(monkeypatch, FakeClient([]))
+    _ops(monkeypatch)
+    for bad in ("opsreq_c|stop", "opsreq_x|stop|kappa", "opsreq_c|exec|kappa",
+                "opsreq_s|restart|mysw-dashboard"):
+        upd = StubUpdate(1, callback_data=bad)
+        run(bot.callback(upd, StubContext()))
+        assert any(t == "Некорректный запрос." for t, _ in upd.callback_query.answers), bad
+
+
+def test_callback_opsreq_then_confirm_executes_verifies_and_audits(monkeypatch):
+    c = FakeContainer("222333444555", "kappa")
+    _iso(monkeypatch, FakeClient([c]))
+    _ops(monkeypatch, containers={"kappa": ["start", "stop", "restart"]})
+    audits = []
+    monkeypatch.setattr(bot, "append_audit",
+                        lambda uid, action, status="ok", details="":
+                        audits.append((action, status, details)))
+    upd = StubUpdate(1, callback_data="opsreq_c|stop|kappa")
+    run(bot.callback(upd, StubContext()))
+    q = upd.callback_query
+    assert q.edits and "Подтвердите" in q.edits[0]
+    assert c.actions == []  # nothing ran before explicit confirmation
+    token = _token_from(q)
+
+    upd2 = StubUpdate(1, callback_data=f"opsconf_{token}")
+    run(bot.callback(upd2, StubContext()))
+    q2 = upd2.callback_query
+    assert c.actions == ["stop"]
+    assert q2.edits and "результат проверен" in q2.edits[0]
+    assert audits and audits[0][0] == "ops:container.stop"
+    assert audits[0][1] == "ok"
+    assert "kappa" in audits[0][2] and "verified=ok" in audits[0][2]
+
+    # verified execution started the cooldown: an immediate re-request is
+    # refused with a wait message, not executed
+    upd3 = StubUpdate(1, callback_data="opsreq_c|stop|kappa")
+    run(bot.callback(upd3, StubContext()))
+    assert any("Подождите" in (t or "") for t, _ in upd3.callback_query.answers)
+    assert q.edits  # prompt unchanged
+
+
+def test_callback_opsconf_wrong_user_rejected(monkeypatch):
+    c = FakeContainer("222333444555", "kappa")
+    # user 2 must be authenticated (session) so the flow reaches the registry,
+    # where the token issued to user 1 must be refused
+    _iso(monkeypatch, FakeClient([c]), admin=(1, 2))
+    _ops(monkeypatch, containers={"kappa": ["stop"]})
+    upd = StubUpdate(1, callback_data="opsreq_c|stop|kappa")
+    run(bot.callback(upd, StubContext()))
+    token = _token_from(upd.callback_query)
+    upd2 = StubUpdate(2, callback_data=f"opsconf_{token}")
+    run(bot.callback(upd2, StubContext()))
+    q2 = upd2.callback_query
+    assert any("wrong_user" in (t or "") for t, _ in q2.answers)
+    assert q2.edits == []
+    assert c.actions == []
+
+
+def test_callback_opscancel_frees_target(monkeypatch):
+    c = FakeContainer("222333444555", "kappa")
+    _iso(monkeypatch, FakeClient([c]))
+    _ops(monkeypatch, containers={"kappa": ["stop"]})
+    upd = StubUpdate(1, callback_data="opsreq_c|stop|kappa")
+    run(bot.callback(upd, StubContext()))
+    upd2 = StubUpdate(1, callback_data="opscancel|c|kappa")
+    run(bot.callback(upd2, StubContext()))
+    assert upd2.callback_query.edits and "отменено" in upd2.callback_query.edits[0]
+    assert c.actions == []
+    # a fresh request after cancel must not hit "busy"
+    upd3 = StubUpdate(1, callback_data="opsreq_c|stop|kappa")
+    run(bot.callback(upd3, StubContext()))
+    assert upd3.callback_query.edits and "Подтвердите" in upd3.callback_query.edits[0]
+
+
+def test_callback_opsreq_service_restart_rejected(monkeypatch):
+    _iso(monkeypatch, FakeClient([]))
+    _ops(monkeypatch, services={"mysw-dashboard": ["start", "stop"]})
+    upd = StubUpdate(1, callback_data="opsreq_s|restart|mysw-dashboard")
+    run(bot.callback(upd, StubContext()))
+    assert any(t == "Некорректный запрос." for t, _ in upd.callback_query.answers)
+
+
+def test_callback_opsreq_service_bad_unit_name_rejected(monkeypatch):
+    _iso(monkeypatch, FakeClient([]))
+    _ops(monkeypatch, services={"mysw-dashboard": ["stop"]})
+    for bad in ("opsreq_s|stop|foo;reboot", "opsreq_s|stop|a$(x)",
+                "opsreq_s|stop|", "opsreq_c|stop|"):
+        upd = StubUpdate(1, callback_data=bad)
+        run(bot.callback(upd, StubContext()))
+        answers = [t for t, _ in upd.callback_query.answers if t]
+        assert answers and answers[0] == "Некорректная цель.", bad
+
+
+def test_callback_opsconf_service_uses_fixed_command_and_verifies(monkeypatch):
+    _iso(monkeypatch, FakeClient([]))
+    _ops(monkeypatch, services={"mysw-dashboard": ["start", "stop"]})
+    cmds = []
+
+    def fake_host_run(cmd, timeout=10):
+        cmds.append(cmd)
+        if "is-active" in cmd:
+            return "inactive"  # verification: unit is down after stop
+        return ""
+
+    monkeypatch.setattr(bot, "host_run", fake_host_run)
+    audits = []
+    monkeypatch.setattr(bot, "append_audit",
+                        lambda uid, action, status="ok", details="":
+                        audits.append((action, status)))
+    upd = StubUpdate(1, callback_data="opsreq_s|stop|mysw-dashboard")
+    run(bot.callback(upd, StubContext()))
+    token = _token_from(upd.callback_query)
+    upd2 = StubUpdate(1, callback_data=f"opsconf_{token}")
+    run(bot.callback(upd2, StubContext()))
+    q2 = upd2.callback_query
+    assert "sudo -n systemctl stop mysw-dashboard" in cmds
+    assert "systemctl is-active mysw-dashboard" in cmds
+    assert q2.edits and "результат проверен" in q2.edits[0]
+    assert audits == [("ops:service.stop", "ok")]
+
+
+def test_callback_opsconf_unverified_reports_failure(monkeypatch):
+    """§13: never claim success until the result is verified."""
+    c = FakeContainer("222333444555", "kappa")
+    _iso(monkeypatch, FakeClient([c]))
+    _ops(monkeypatch, containers={"kappa": ["stop"]})
+
+    async def bad_verify(name, action):
+        return "state=running"
+
+    monkeypatch.setattr(bot, "_ops_verify_container", bad_verify)
+    audits = []
+    monkeypatch.setattr(bot, "append_audit",
+                        lambda uid, action, status="ok", details="":
+                        audits.append(status))
+    upd = StubUpdate(1, callback_data="opsreq_c|stop|kappa")
+    run(bot.callback(upd, StubContext()))
+    token = _token_from(upd.callback_query)
+    upd2 = StubUpdate(1, callback_data=f"opsconf_{token}")
+    run(bot.callback(upd2, StubContext()))
+    q2 = upd2.callback_query
+    assert q2.edits and "НЕ проверено" in q2.edits[0]
+    assert audits == ["fail"]
+    # failed verification must NOT start the cooldown -> immediate retry allowed
+    upd3 = StubUpdate(1, callback_data="opsreq_c|stop|kappa")
+    run(bot.callback(upd3, StubContext()))
+    assert upd3.callback_query.edits and "Подтвердите" in upd3.callback_query.edits[0]
+
+
+def test_callback_opsconf_unknown_token_rejected(monkeypatch):
+    _iso(monkeypatch, FakeClient([]))
+    _ops(monkeypatch)
+    upd = StubUpdate(1, callback_data="opsconf_deadbeefnotatoken")
+    run(bot.callback(upd, StubContext()))
+    assert any("unknown_token" in (t or "") for t, _ in upd.callback_query.answers)
 
 
 def test_callback_logs_renders_and_has_back_to_detail(monkeypatch):

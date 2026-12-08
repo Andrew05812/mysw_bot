@@ -247,6 +247,81 @@ def render_dns(nameservers: Optional[List[str]] = None,
     return _clamp("\n".join(lines))
 
 
+def render_dns_diag(diag: Optional[Dict[str, Any]]) -> str:
+    """3.9.0 DNS Diagnostics screen (spec §5). Pure rendering of dns_probe
+    results; UNKNOWN when there is no data - never implied OK."""
+    if not isinstance(diag, dict) or not diag:
+        return ("*DNS-диагностика*\n\n"
+                "🔍 Нет данных. Запусти диагностику - результат появится здесь.")
+    lines = ["*DNS-диагностика*", ""]
+    servers = [s for s in (diag.get("servers") or []) if isinstance(s, str)]
+    domains = [d for d in (diag.get("domains") or []) if isinstance(d, str)]
+    if servers:
+        lines.append(f"*Резолверы:* {', '.join(_esc(s) for s in servers)}")
+    if domains:
+        lines.append(f"*Домены:* {', '.join(_esc(d) for d in domains)}")
+    summary = diag.get("summary") if isinstance(diag.get("summary"), dict) else {}
+    overall = summary.get("overall")
+    emoji = {"ok": "🟢", "dns_unreachable": "🔴", "degraded": "🟠",
+             "unknown": "🔍"}.get(overall, "🔍")
+    label = {"ok": "системный резолвер работает",
+             "dns_unreachable": "прямые DNS-запросы не проходят",
+             "degraded": "частичные сбои - см. детали",
+             "unknown": "недостаточно данных для вывода"}.get(overall, overall or "нет данных")
+    lines.append(f"{emoji} *Итог:* {label}")
+    per_domain = summary.get("per_domain") if isinstance(summary.get("per_domain"), dict) else {}
+    detail = summary.get("detail") if isinstance(summary.get("detail"), dict) else {}
+    if per_domain:
+        lines.append("")
+        lines.append("*По доменам:*")
+        verdict_labels = {
+            "resolver_ok": "🟢 системный резолвер OK",
+            "resolver_broken_direct_ok": "🟠 системный резолвер сломан, прямой DNS работает",
+            "udp_blocked_tcp_ok": "🟠 UDP-53 блокируется, TCP-53 отвечает",
+            "dns_unreachable": "🔴 DNS недоступен",
+            "unknown": "🔍 нет данных",
+        }
+        for dom, verdict in per_domain.items():
+            lines.append(f"  {_esc(dom)}: {verdict_labels.get(verdict, verdict)}")
+            d = detail.get(dom) if isinstance(detail.get(dom), dict) else {}
+            errs = [e for e in (d.get("direct_errors") or []) if isinstance(e, str)][:4]
+            if errs:
+                lines.append(f"     ошибки: {', '.join(_esc(e) for e in errs)}")
+    checks = [c for c in (diag.get("checks") or []) if isinstance(c, dict)]
+    if checks:
+        lines.append("")
+        lines.append("*Прямые запросы (доказательства):*")
+        for c in checks[:16]:
+            ok = c.get("ok")
+            mark = "🟢" if ok is True else ("🔴" if ok is False else "🔍")
+            lat = c.get("latency_ms")
+            lat_s = f" {lat}ms" if isinstance(lat, (int, float)) else ""
+            err = c.get("error")
+            # Error values are internal dns_probe codes (stable constants),
+            # not user input: render them raw so the exact code stays readable.
+            err_s = f" — {err}" if err else ""
+            lines.append(f"  {mark} {c.get('proto', '?')}/{_esc(c.get('server'))} "
+                         f"{_esc(c.get('domain'))}{lat_s}{err_s}")
+    resolver = [r for r in (diag.get("resolver") or []) if isinstance(r, dict)]
+    if resolver:
+        lines.append("")
+        lines.append("*Системный резолвер (getaddrinfo):*")
+        for r in resolver[:6]:
+            ok = r.get("ok")
+            mark = "🟢" if ok is True else ("🔴" if ok is False else "🔍")
+            addrs = ", ".join(str(a) for a in (r.get("addresses") or [])[:3])
+            err = r.get("error")
+            if ok is True:
+                lines.append(f"  {mark} {_esc(r.get('domain'))}: {addrs or 'OK'}")
+            else:
+                lines.append(f"  {mark} {_esc(r.get('domain'))}: "
+                             f"{err if err else 'нет данных'}")
+    lines.append("")
+    lines.append("_Открытый TCP/53 не считается доказательством работающего DNS "
+                 "- учитываются только реальные ответы._")
+    return _clamp("\n".join(lines))
+
+
 def _safe_tailscale(ts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Defensive whitelist: only display-safe fields, never keys/UUIDs."""
     out: Dict[str, Any] = {"self": None, "peers": []}
@@ -735,7 +810,8 @@ def netc_kb_rows(show_30d: bool = False) -> List[List[Any]]:
     rows: List[List[Any]] = [
         [("🔍 Проверить сеть", "netc:check")],
         [("🔌 Интерфейсы", "netc:iface"), ("🧭 Маршруты", "netc:routes")],
-        [("🌐 DNS", "netc:dns"), ("🔐 Tailscale", "netc:ts")],
+        [("🌐 DNS", "netc:dns"), ("🧪 DNS-диагностика", "netc:dnsdiag")],
+        [("🔐 Tailscale", "netc:ts")],
         [("🌉 Gateway", "netc:gw")],
         [("📊 1ч", "netc:hist1"), ("📊 24ч", "netc:hist24"), ("📊 7д", "netc:hist7")],
     ]
