@@ -41,14 +41,17 @@ set -Eeuo pipefail
    (commit c6bffb4) + нормализация прав рабочего дерева.
 2. **Dirty tree после ручного chmod**: `git checkout -- .` вернул дерево
    к индексу (core.fileMode=true; bot.py 755, остальные 644).
-3. **TimedOut в smoke2**: не баг кода. Диагностика 08.12.2026:
-   блокировка TCP к Telegram IP + обрыв TLS-handshake к
-   `*.workers.dev` после ~15 с (SSL_ERROR_SYSCALL), при исправном
-   общем интернете (github/cloudflare TLS 200). Меры: три retry-цикла
-   (30 попыток суммарно, 07.12 17:25–22:15 UTC — все упали, каждый
-   раз штатный авто-rollback). Итог и таблица проб —
-   в `production-validation.md`. Перед новым циклом проверять окно:
-   `python3 /tmp/worker_probe.py` (ожидание `STATUS: 200`).
+3. **TimedOut в smoke2** (разрешён): не баг кода. Диагностика
+   08.12.2026: блокировка TCP к Telegram IP + обрыв TLS-handshake к
+   `*.workers.dev` после ~15 с (SSL_ERROR_SYSCALL) при исправном общем
+   интернете. Меры: три retry-цикла (30 попыток, 07.12 17:25–22:15 UTC,
+   каждый раз штатный авто-rollback). К 08.12 09:30 UTC путь
+   восстановился; цикл 5 (гейт httpx-пробой через production-контейнер)
+   задеплоил 3.8.0 с первой попытки. Урок: urllib-пробы блокирует
+   Cloudflare 1010 — гейт цикла должен повторять клиент smoke2 (httpx):
+   `timeout 100 docker exec -i mybot python3 - < /tmp/httpx_probe.py`
+   (ожидание `TELEGRAM_API: OK`). Итог и таблица проб —
+   в `production-validation.md`.
 
 ## Rollback
 

@@ -2,11 +2,22 @@
 
 ## Статус деплоя
 
-**BLOCKED (внешний фактор, подтверждена диагностика 08.12.2026).**
-Деплой 3.8.0 через `/usr/local/sbin/mybot-deploy` блокируется
-внешним вмешательством на пути к Telegram; код и образ не при чём.
+**DEPLOYED 08.12.2026 09:30 UTC — успех с первой попытки (цикл 5).**
 
-### Диагностика причины (08.12.2026 07:30–08:10 UTC)
+- Путь: `/usr/local/sbin/mybot-deploy`, лог `/tmp/mybot-deploy-retry5.log`.
+- Образ: `mybot:6cb63371840a` (main, commit 6cb6337). Smoke1
+  `HOST_SSH: MYBOT_SSH_OK`; smoke2 `TELEGRAM_API: OK True` (httpx через
+  Worker).
+- Контейнер `mybot`: running, RestartCount=0, traceback в логах нет;
+  точка отката `mybot-rollback-20261208T093032Z-2307320`.
+- Причина прежней блокировки (обрыв TLS к `*.workers.dev`) к моменту
+  запуска цикла 5 не воспроизводилась. Гейт цикла 4 (urllib-проба)
+  оказался непригоден: Cloudflare error 1010 (WAF bot-fight) блокирует
+  urllib-отпечаток клиента, хотя httpx проходит. Цикл 5 использует
+  точно тот же клиент, что smoke2 (httpx внутри production-контейнера,
+  `/tmp/httpx_probe.py`) — окно подтверждено пробой, деплой запущен.
+
+### История блокировки: диагностика (08.12.2026 07:30–08:10 UTC)
 
 Стратификация проб с GMKtec (masked-проба Worker без раскрытия
 секретов, `/tmp/worker_probe.py`; curl-сравнение):
@@ -27,7 +38,7 @@
 (`watchdog: polling_unavailable`) и периодически восстанавливается
 (окна ~12–85 мин) — деплой возможен в фазы доступности.
 
-### История retry-циклов (исчерпано 30/30 попыток)
+### История retry-циклов (циклы 1–3: 30/30 упали; цикл 5: успех)
 
 - Цикл 1 (`/tmp/mybot-deploy-retry.sh`, 10 × 180 c): 10/10 упали на
   smoke2 (`TimedOut`), «ALL ATTEMPTS FAILED» 07.12 17:59 UTC.
@@ -37,10 +48,16 @@
   failed 07.12 20:12–22:00 UTC, «ALL ATTEMPTS FAILED» 22:15 UTC.
 - Каждое падение — со штатным авто-rollback («Rollback container
   restored»); production-контейнер 3.7.x работал непрерывно.
-- Маркеры будущего цикла: «DEPLOY OK on attempt N» /
-  «ALL ATTEMPTS FAILED». После успеха — выполнять чеклист ниже.
-- Проверка живости пути перед запуском цикла (не трогает секреты):
-  `python3 /tmp/worker_probe.py` — при `STATUS: 200` окно открыто.
+- Цикл 4 (`/tmp/mybot-deploy-retry4.sh`, гейт urllib-пробы) остановлен
+  без деплой-попыток: гейт требовал `STATUS: 200` от urllib, а Cloudflare
+  1010 для этого отпечатка не даст 200 никогда — цикл был бы слеп.
+- Цикл 5 (`/tmp/mybot-deploy-retry5.sh`, гейт httpx-пробы через
+  production-контейнер): итерация 1 — окно открыто, «DEPLOY OK on
+  attempt 1» 09:30 UTC.
+- Проверка живости пути перед новым циклом (не трогает секреты):
+  `timeout 100 docker exec -i mybot python3 - < /tmp/httpx_probe.py` —
+  при `TELEGRAM_API: OK` окно открыто. urllib-проба
+  (`/tmp/worker_probe.py`) непригодна как гейт (Cloudflare 1010).
 - Маршрутизацию/DNS/MTU/Tailscale/Xray не меняли (запрет §13).
   Действие по спеке: задокументировать и дождаться фазы
   восстановления сети.
@@ -48,32 +65,33 @@
 Production до деплоя: контейнер `mybot` (образ 3.7.x), работает,
 данные в `/home/adelf/.local/share/mybot/data` не тронуты.
 
-## Чеклист 18 пост-проверок (выполнить после успешного деплоя)
+## Чеклист 18 пост-проверок (выполнен 08.12.2026 09:35 UTC)
 
 | # | Проверка | Метод | Статус |
 |---|---|---|---|
-| 1 | деплой-скрипт завершён с «DEPLOY OK» | лог | PENDING |
-| 2 | контейнер `mybot` running | `docker ps` | PENDING |
-| 3 | рестарт-счётчик ≈ 0 после старта | `docker inspect` | PENDING |
-| 4 | образ = `mybot:<commit>` | `docker ps`/inspect | PENDING |
-| 5 | логи старта без traceback | `docker logs --tail 100` | PENDING |
-| 6 | 10 security-таблиц в metrics.db | `docker exec python3` sqlite3 `mode=ro` | PENDING |
-| 7 | `password_credentials` — 1 строка, scrypt-params | тот же вызов | PENDING |
-| 8 | пароль не просочился в логи | grep по `docker logs` (паттерны BOT_ACCESS_PASSWORD/пароль) | PENDING |
-| 9 | `import bot` в работающем контейнере | `docker exec python3 -c "import bot"` | PENDING |
-| 10 | outbox: таблицы созданы, счётчик 0 | sqlite3 mode=ro | PENDING |
-| 11 | ADMIN_IDS пуст — бот НЕ падает | логи старта | PENDING |
-| 12 | `/start` без пароля → отказ в админ-действиях | вручную владельцем | PENDING |
-| 13 | вход по паролю владельца → доступ | вручную владельцем (пароль НЕ меняется в smoke) | PENDING |
-| 14 | неверный пароль → отказ + auth_attempts | вручную + sqlite3 ro | PENDING |
-| 15 | не-админ получает отказ на sec:* | вручную (второй аккаунт, если есть) | PENDING |
-| 16 | Network Center: gateway mysw-gw статус честный | UI/проверка | PENDING |
-| 17 | данные 3.7.x переживают (метрики, incidents) | sqlite3 ro: старые таблицы на месте | PENDING |
-| 18 | нет секрета в env-выводах/логах post-checks | проверка вывода | PENDING |
+| 1 | деплой-скрипт завершён с «DEPLOY OK» | лог `/tmp/mybot-deploy-retry5.log` | PASS |
+| 2 | контейнер `mybot` running | `docker ps` (Up) | PASS |
+| 3 | рестарт-счётчик ≈ 0 после старта | `docker inspect` RestartCount=0 | PASS |
+| 4 | образ = `mybot:<commit>` | `mybot:6cb63371840a` | PASS |
+| 5 | логи старта без traceback | grep traceback/exception по 200 строкам — 0 | PASS |
+| 6 | 10 security-таблиц в metrics.db | sqlite3 `mode=ro`: 10/10, missing=[] | PASS |
+| 7 | `password_credentials` — 1 строка, scrypt-params | CRED_COUNT=1, algorithm=scrypt, params N=16384 r=8 p=1 dklen=32 salt_len=16 | PASS |
+| 8 | пароль не просочился в логи | grep BOT_ACCESS_PASSWORD/password_hash/salt= по логам — 0 | PASS |
+| 9 | `import bot` в работающем контейнере | `IMPORT_BOT: OK` | PASS |
+| 10 | outbox: таблицы созданы, счётчик 0 | outbox 0, deliveries 0 | PASS |
+| 11 | ADMIN_IDS пуст — бот НЕ падает | контейнер Up, RestartCount=0, без traceback | PASS |
+| 12 | `/start` без пароля → отказ в админ-действиях | вручную владельцем | PENDING (owner) |
+| 13 | вход по паролю владельца → доступ | вручную владельцем (пароль НЕ меняется в smoke) | PENDING (owner) |
+| 14 | неверный пароль → отказ + auth_attempts | вручную + sqlite3 ro | PENDING (owner) |
+| 15 | не-админ получает отказ на sec:* | вручную (второй аккаунт, если есть) | PENDING (owner) |
+| 16 | Network Center: gateway mysw-gw статус честный | UI/проверка | PENDING (owner) |
+| 17 | данные 3.7.x переживают (метрики, incidents) | `samples` — 485 строк на месте | PASS |
+| 18 | нет секрета в env-выводах/логах post-checks | вывод проб masked (PASSWORD_ROWS/AUTHORIZED redacted MCP), grep чист | PASS |
 
-Проверки 6–11, 17 автоматизируемые (одна python3-команда в контейнере);
-12–16 — только вручную владельцем: smoke-тесты специально НЕ трогают
-пароль владельца и не создают реальных сессий.
+Проверки 6–11, 17–18 выполнены автоматически (python3 sqlite3 `mode=ro`
++ docker exec); 12–16 — только вручную владельцем: smoke-тесты
+специально НЕ трогают пароль владельца и не создают реальных сессий.
+До выполнения 12–16 релиз в статусе «deployed, pending owner validation».
 
 ## Правило объявления успеха
 
