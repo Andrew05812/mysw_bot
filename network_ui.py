@@ -9,7 +9,10 @@ never NORMAL/OK. One working probe never implies the whole network is fine.
 """
 from __future__ import annotations
 
+import time
 from typing import Any, Dict, List, Optional
+
+from metrics_store import sparkline
 
 MAX_TG_LEN = 4096
 
@@ -486,18 +489,263 @@ def render_gateway(gw: Optional[Dict[str, Any]] = None,
     return _clamp("\n".join(lines))
 
 
-def netc_kb_rows() -> List[List[Any]]:
+def _fmt_ts(ts: Any) -> str:
+    try:
+        return time.strftime("%d.%m %H:%M", time.localtime(int(ts)))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return "?"
+
+
+def _fmt_age(seconds: Any) -> str:
+    try:
+        s = max(0, int(seconds))
+    except (TypeError, ValueError):
+        return "?"
+    if s < 3600:
+        return f"{s // 60} мин назад"
+    if s < 86400:
+        return f"{s // 3600} ч {s % 3600 // 60} мин назад"
+    return f"{s // 86400} д {s % 86400 // 3600} ч назад"
+
+
+def _fmt_pct(v: Any) -> str:
+    return f"{v}%" if isinstance(v, (int, float)) else "нет данных"
+
+
+def _fmt_ms(v: Any) -> str:
+    return f"{v:.0f} ms" if isinstance(v, (int, float)) else "нет данных"
+
+
+def render_history(stats: Optional[Dict[str, Any]],
+                   loss_points: Optional[List[tuple]] = None,
+                   rtt_points: Optional[List[tuple]] = None,
+                   period_label: str = "",
+                   peer: Optional[str] = None,
+                   latest_row: Optional[Dict[str, Any]] = None,
+                   now_ts: Optional[int] = None) -> str:
+    """Network History screen (3.8.1 §6).
+
+    ``stats`` comes from NetworkStore.history_stats (None = empty window);
+    points are (bucket_ts, avg) pairs from NetworkStore.downsampled (empty
+    buckets are omitted upstream — no fabricated points). UNKNOWN data
+    renders as "нет данных", never as 0% loss / 0 ms.
+    """
+    lines = ["*📊 История gateway*", ""]
+    lines.append(f"Peer: {_esc(peer or '?')}")
+    if period_label:
+        lines.append(f"Период: {_esc(period_label)}")
+    lines.append("")
+    if not isinstance(stats, dict):
+        lines.append("🔍 Нет измерений за выбранный период.")
+        lines.append("")
+        if isinstance(latest_row, dict) and latest_row.get("ts"):
+            lines.append(f"_Последняя запись вне окна: {_fmt_ts(latest_row['ts'])}_")
+        else:
+            lines.append("_История пуста. Выполните серию: «🌉 Gateway»._")
+        return _clamp("\n".join(lines))
+    n_series = stats.get("series_count") or 0
+    attempts = stats.get("attempts_done") or 0
+    ok_n = stats.get("successes") or 0
+    fail_n = stats.get("failures") or 0
+    unknown_n = max(0, attempts - ok_n - fail_n)
+    lines.append(f"Измерений: {n_series} · попыток выполнено: {attempts}")
+    lines.append(f"Успешные: {ok_n} · неуспешные: {fail_n} · без результата: {unknown_n}")
+    avg_loss = stats.get("avg_loss_pct")
+    max_loss = stats.get("max_loss_pct")
+    if avg_loss is None:
+        lines.append("Средняя потеря: 🔍 нет данных (UNKNOWN)")
+    else:
+        mx = f" · макс {_fmt_pct(max_loss)}" if max_loss is not None else ""
+        lines.append(f"Средняя потеря: {_fmt_pct(avg_loss)}{mx}")
+    avg_rtt = stats.get("avg_rtt_ms")
+    max_rtt = stats.get("max_rtt_ms")
+    if avg_rtt is None and max_rtt is None:
+        lines.append("Задержка: 🔍 нет данных (UNKNOWN)")
+    else:
+        lines.append(f"Задержка: ср {_fmt_ms(avg_rtt)} · макс {_fmt_ms(max_rtt)}")
+    direct = stats.get("direct_count") or 0
+    derp = stats.get("derp_count") or 0
+    lines.append(f"Путь: Direct {direct} · DERP {derp}")
+    degraded = stats.get("degraded_count")
+    if degraded:
+        lines.append(f"Серий со статусом != ok: {degraded}")
+    if loss_points:
+        lines.append("")
+        lines.append("Потери по времени:")
+        lines.append(f"`{sparkline(loss_points)}`")
+    if rtt_points:
+        lines.append("")
+        lines.append("Задержка по времени:")
+        lines.append(f"`{sparkline(rtt_points)}`")
+    lines.append("")
+    if isinstance(latest_row, dict) and latest_row.get("ts"):
+        st = str(latest_row.get("status") or "?")
+        mark = {"ok": "🟢", "unknown": "🔍"}.get(st, "🟠")
+        att = (f"{latest_row.get('attempts_done')}/{latest_row.get('attempts_planned')}"
+               f" попыток")
+        lines.append(f"Текущее состояние: {mark} {_esc(st)} "
+                     f"(последняя серия: {att}, потери {_fmt_pct(latest_row.get('loss_pct'))})")
+        ts_last = latest_row["ts"]
+        age = f" · {_fmt_age(now_ts - ts_last)}" if now_ts else ""
+        lines.append(f"Последняя проверка: {_fmt_ts(ts_last)}{age}")
+    else:
+        lines.append("Текущее состояние: 🔍 нет сохранённых серий")
+    return _clamp("\n".join(lines))
+
+
+def _all_failed(probes: List[Dict[str, Any]]) -> bool:
+    """True only when at least one probe has a DECIDED result and none ok.
+    UNKNOWN (ok=None) probes never count as failures (spec §4/§8)."""
+    decided = [p for p in probes if p.get("ok") is not None]
+    return bool(decided) and not any(p.get("ok") is True for p in decided)
+
+
+def render_diag(routes: Optional[List[Dict[str, Any]]] = None,
+                probes: Optional[List[Dict[str, Any]]] = None,
+                ts: Optional[Dict[str, Any]] = None,
+                gw_latest: Optional[Dict[str, Any]] = None,
+                gw_cfg: Optional[Dict[str, Any]] = None,
+                now_ts: Optional[int] = None) -> str:
+    """Segment-by-segment diagnostics (3.8.1 §7): local segment, external
+    internet (several IP targets), DNS, Tailscale gateway, HTTPS health — plus
+    a summary that states the PROBABLE localization only, never a definite
+    cause. Missing data stays UNKNOWN."""
+    gw_cfg = gw_cfg if isinstance(gw_cfg, dict) else {}
+    peer_name = str(gw_cfg.get("peer") or "mysw-gw")
+    lines = ["*🧩 Диагностика по участкам*", ""]
+
+    routes = [r for r in (routes or []) if isinstance(r, dict)]
+    defaults = [r for r in routes if r.get("dst") == "default"]
+    lines.append("*1. Локальный сегмент*")
+    if defaults:
+        d = sorted(defaults, key=lambda r: (r.get("metric") is None,
+                                            r.get("metric") or 0))[0]
+        lines.append(f"🟢 default via {_esc(d.get('gateway')) or '?'} "
+                     f"dev {_esc(d.get('iface')) or '?'}")
+    else:
+        lines.append("🔴 default-маршрут отсутствует")
+    lines.append("")
+
+    probes = [p for p in (probes or []) if isinstance(p, dict)]
+    tcp = [p for p in probes if p.get("kind") == "tcp"]
+    dns = [p for p in probes if p.get("kind") == "dns"]
+    https = [p for p in probes if p.get("kind") == "https"]
+
+    lines.append("*2. Внешний интернет (IP-пробы)*")
+    if tcp:
+        for p in tcp[:8]:
+            lines.append(_fmt_probe(p))
+    else:
+        lines.append("🔍 IP-пробы не выполнялись")
+    lines.append("")
+
+    lines.append("*3. DNS*")
+    if dns:
+        for p in dns[:8]:
+            lines.append(_fmt_probe(p))
+    else:
+        lines.append("🔍 DNS-пробы не выполнялись")
+    lines.append("")
+
+    lines.append(f"*4. Tailscale gateway ({_esc(peer_name)})*")
+    safe = _safe_tailscale(ts)
+    peer_entry = None
+    for p in safe["peers"]:
+        if (p.get("name") or "").lower() == peer_name.lower():
+            peer_entry = p
+            break
+    if peer_entry is None:
+        lines.append("🔍 peer не найден в tailscale status")
+    elif peer_entry.get("online") is True:
+        lines.append(f"🟢 peer online ({'relay' if peer_entry.get('relay') else 'direct'})")
+    elif peer_entry.get("online") is False:
+        lines.append("⚪ peer offline")
+    else:
+        lines.append("🔍 peer: состояние неизвестно")
+    if isinstance(gw_latest, dict) and gw_latest.get("ts"):
+        att = (f"{gw_latest.get('attempts_done')}/{gw_latest.get('attempts_planned')}"
+               f" попыток")
+        lines.append(f"Последняя серия: {att} · RTT ср {_fmt_ms(gw_latest.get('avg_rtt_ms'))}"
+                     f" · потери {_fmt_pct(gw_latest.get('loss_pct'))}")
+        direct = gw_latest.get("direct_count") or 0
+        derp = gw_latest.get("derp_count") or 0
+        lines.append(f"Direct {direct} · DERP {derp}")
+        age = f" · {_fmt_age(now_ts - gw_latest['ts'])}" if now_ts else ""
+        lines.append(f"_Замер: {_fmt_ts(gw_latest['ts'])}{age}_")
+    else:
+        lines.append("_Нет сохранённых серий (выполните «🌉 Gateway»)._")
+    lines.append("")
+
+    lines.append("*5. HTTPS health*")
+    if https:
+        for p in https[:8]:
+            lines.append(_fmt_probe(p))
+    else:
+        lines.append("🔍 HTTPS-пробы не выполнялись")
+    lines.append("")
+
+    lines.append("*Сводка (вероятная локализация)*")
+    lines.append(_diag_summary(defaults, tcp, dns, https, peer_entry, gw_latest))
+    return _clamp("\n".join(lines))
+
+
+def _diag_summary(defaults, tcp, dns, https, peer_entry, gw_latest) -> str:
+    """Probable localization only (spec §7). UNKNOWN data never implies a
+    specific fault."""
+    all_probes = tcp + dns + https
+    decided = [p for p in all_probes if p.get("ok") is not None]
+    if not defaults:
+        return "🔴 Проблема, вероятно, в локальном сегменте: нет маршрута по умолчанию."
+    if not all_probes:
+        return "🔍 Данных недостаточно для локализации (пробы не выполнялись)."
+    if not decided:
+        return "🔍 Данных недостаточно для локализации (нет определённых результатов)."
+    internet_up = (any(p.get("ok") is True for p in tcp)
+                   or any(p.get("ok") is True for p in https))
+    if _all_failed(tcp) and _all_failed(dns):
+        return "🔴 Внешний канал, вероятно, недоступен: не проходят ни IP-пробы, ни DNS."
+    if _all_failed(tcp):
+        return "🔴 Внешний канал, вероятно, недоступен: все IP-пробы не прошли."
+    if _all_failed(dns) and internet_up:
+        return "🟠 Вероятно, проблема с DNS: IP-пробы при этом проходят."
+    if isinstance(peer_entry, dict) and peer_entry.get("online") is False:
+        return ("🟠 Интернет работает; вероятно, проблема на стороне Tailscale "
+                "или удалённого узла (peer offline).")
+    if internet_up and isinstance(gw_latest, dict) \
+            and isinstance(gw_latest.get("loss_pct"), (int, float)) \
+            and float(gw_latest["loss_pct"]) > 0:
+        return (f"🟡 Интернет работает; вероятно, деградация канала до gateway "
+                f"(последняя серия: потери {_fmt_pct(gw_latest['loss_pct'])}).")
+    if _all_failed(https) and internet_up:
+        return ("🟠 Вероятно, проблемы TLS/HTTP на уровне отдельных целей "
+                "(IP-пробы проходят).")
+    if internet_up and peer_entry is None:
+        return ("🟡 Интернет работает; peer не найден — состояние "
+                "Tailscale-сегмента UNKNOWN.")
+    return "🟢 Явных проблем не обнаружено по доступным данным."
+
+
+def netc_kb_rows(show_30d: bool = False) -> List[List[Any]]:
     """Network Center inline keyboard rows: (text, callback_data) tuples.
 
-    Callback data stays far below the 64-byte Telegram limit.
+    Callback data stays far below the 64-byte Telegram limit. The 30-day
+    history button appears only when older data actually exists (bot.py
+    checks the store before rebuilding the keyboard).
     """
-    return [
+    rows: List[List[Any]] = [
         [("🔍 Проверить сеть", "netc:check")],
         [("🔌 Интерфейсы", "netc:iface"), ("🧭 Маршруты", "netc:routes")],
         [("🌐 DNS", "netc:dns"), ("🔐 Tailscale", "netc:ts")],
         [("🌉 Gateway", "netc:gw")],
-        [("🛰 VPN", "netc:vpn"), ("☁️ Cloud.ru", "netc:cloud")],
-        [("🐳 Docker сети", "netc:dnet"), ("🗺 Топология", "netc:topo")],
-        [("📈 Трафик", "netc:net")],
-        [("◀️ Меню", "netc:menu")],
+        [("📊 1ч", "netc:hist1"), ("📊 24ч", "netc:hist24"), ("📊 7д", "netc:hist7")],
     ]
+    mid: List[Any] = []
+    if show_30d:
+        mid.append(("📊 30д", "netc:hist30"))
+    mid.append(("🧩 Диагностика", "netc:diag"))
+    rows.append(mid)
+    rows.append([("🛰 VPN", "netc:vpn"), ("☁️ Cloud.ru", "netc:cloud")])
+    rows.append([("🐳 Docker сети", "netc:dnet"), ("🗺 Топология", "netc:topo")])
+    rows.append([("📈 Трафик", "netc:net")])
+    rows.append([("◀️ Меню", "netc:menu")])
+    return rows

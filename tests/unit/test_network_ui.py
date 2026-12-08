@@ -149,20 +149,172 @@ def test_render_vpn_none_safe():
     assert len(text) > 0
 
 
+# --- network history (3.8.1 §6) ---------------------------------------------
+
+def _stats(**over):
+    base = {"series_count": 2, "attempts_done": 20, "successes": 18,
+            "failures": 2, "avg_loss_pct": 10.0, "avg_rtt_ms": 42.3,
+            "max_rtt_ms": 60.0, "max_loss_pct": 30.0, "direct_count": 17,
+            "derp_count": 1, "last_ts": 1000000, "degraded_count": 1}
+    base.update(over)
+    return base
+
+
+def test_history_none_stats_no_fabricated_zero():
+    text = network_ui.render_history(None, None, None, "24 часа", peer="mysw-gw")
+    assert "Нет измерений" in text
+    assert "История пуста" in text
+    assert "0%" not in text  # UNKNOWN must never render as 0% loss
+
+
+def test_history_none_stats_with_latest_outside_window():
+    latest = {"ts": 999999, "status": "ok"}
+    text = network_ui.render_history(None, None, None, "1 час",
+                                     peer="mysw-gw", latest_row=latest)
+    assert "вне окна" in text
+
+
+def test_history_with_data_and_sparkline():
+    pts = [(1000000 + i * 60, float(i)) for i in range(6)]
+    text = network_ui.render_history(
+        _stats(), pts, pts, "24 часа", peer="mysw-gw",
+        latest_row={"ts": 1000000, "status": "ok", "loss_pct": 10.0,
+                    "attempts_done": 10, "attempts_planned": 10},
+        now_ts=1000360)
+    assert "Измерений: 2" in text
+    assert "Direct 17" in text and "DERP 1" in text
+    assert network_ui.sparkline is not None or "▁" in text
+    assert any(ch in text for ch in " ▁▂▃▄▅▆▇█")
+    assert "Текущее состояние" in text
+
+
+def test_history_unknown_avg_loss_not_zero():
+    text = network_ui.render_history(
+        _stats(avg_loss_pct=None, avg_rtt_ms=None, max_rtt_ms=None,
+               max_loss_pct=None), None, None, "7 дней", peer="mysw-gw")
+    assert "нет данных" in text
+    assert "Средняя потеря: 0%" not in text
+
+
+def test_history_clamped():
+    pts = [(i, float(i)) for i in range(3000)]
+    text = network_ui.render_history(_stats(), pts, pts, "30 дней",
+                                     peer="x" * 500)
+    assert len(text) <= 4096
+
+
+# --- segment diagnostics (3.8.1 §7) -----------------------------------------
+
+def _probe(kind, ok, target="t", error=None, latency=None):
+    return {"kind": kind, "target": target, "ok": ok, "error": error,
+            "latency_ms": latency, "phases": None}
+
+
+def test_diag_no_routes_no_probes_local_segment_wins():
+    # Missing default route is a definite local failure: rule #1 outranks
+    # "not enough data" (probes never even ran in that state).
+    text = network_ui.render_diag(None, None, None, None, {})
+    assert "default-маршрут отсутствует" in text
+    assert "не выполнялись" in text
+    assert "локальном сегменте" in text
+
+
+def test_diag_no_routes_but_probes_ran_still_local():
+    text = network_ui.render_diag([], [_probe("tcp", True)], None, None, {})
+    assert "локальном сегменте" in text
+
+
+def test_diag_missing_default_route_local_segment():
+    text = network_ui.render_diag([], [_probe("tcp", True)], None, None, {})
+    assert "локальном сегменте" in text
+
+
+def test_diag_dns_failure_with_tcp_ok():
+    routes = [_route()]
+    probes = [_probe("tcp", True, "1.1.1.1:443", latency=12.0),
+              _probe("dns", False, "google.com", error="SERVFAIL")]
+    text = network_ui.render_diag(routes, probes, None, None, {})
+    assert "проблема с DNS" in text
+
+
+def test_diag_all_ok_peer_online_no_problem():
+    routes = [_route()]
+    probes = [_probe("tcp", True, "1.1.1.1:443", latency=10.0),
+              _probe("dns", True, "google.com"),
+              _probe("https", True, "https://1.1.1.1/")]
+    ts = {"peers": [{"name": "mysw-gw", "online": True, "relay": False}]}
+    text = network_ui.render_diag(routes, probes, ts, None, {"peer": "mysw-gw"})
+    assert "Явных проблем не обнаружено" in text
+    assert "peer online" in text
+
+
+def test_diag_all_unknown_probes_not_declared_down():
+    routes = [_route()]
+    probes = [_probe("tcp", None, "1.1.1.1:443", error="no output"),
+              _probe("dns", None, "google.com")]
+    text = network_ui.render_diag(routes, probes, None, None, {})
+    assert "Данных недостаточно" in text
+    assert "недоступен" not in text
+
+
+def test_diag_gw_loss_degradation_hint():
+    routes = [_route()]
+    probes = [_probe("tcp", True, "1.1.1.1:443", latency=10.0),
+              _probe("dns", True, "google.com")]
+    ts = {"peers": [{"name": "mysw-gw", "online": True}]}
+    gw_latest = {"ts": 1000000, "status": "degraded", "loss_pct": 20.0,
+                 "attempts_done": 10, "attempts_planned": 10,
+                 "avg_rtt_ms": 55.0, "direct_count": 8, "derp_count": 2}
+    text = network_ui.render_diag(routes, probes, ts, gw_latest,
+                                  {"peer": "mysw-gw"}, now_ts=1000060)
+    assert "деградация" in text
+    assert "Последняя серия: 10/10" in text
+
+
+def test_diag_peer_offline_localized_to_tailscale():
+    routes = [_route()]
+    probes = [_probe("tcp", True, "1.1.1.1:443", latency=10.0)]
+    ts = {"peers": [{"name": "mysw-gw", "online": False}]}
+    text = network_ui.render_diag(routes, probes, ts, None, {"peer": "mysw-gw"})
+    assert "peer offline" in text
+
+
+def test_diag_clamped():
+    probes = [_probe("https", False, "https://x/" * 40, error="e" * 300)
+              for _ in range(50)]
+    text = network_ui.render_diag([_route() for _ in range(200)], probes,
+                                  None, None, {})
+    assert len(text) <= 4096
+
+
 # --- keyboard ---------------------------------------------------------------
 
-def _flat_callbacks():
-    return [data for row in network_ui.netc_kb_rows()
+def _flat_callbacks(show30=False):
+    return [data for row in network_ui.netc_kb_rows(show_30d=show30)
             for (_label, data) in row]
 
 
 def test_netc_kb_rows_callback_data_within_64_bytes():
-    for row in network_ui.netc_kb_rows():
-        for (_label, data) in row:
-            assert len(data.encode("utf-8")) <= 64
+    for show30 in (False, True):
+        for row in network_ui.netc_kb_rows(show_30d=show30):
+            for (_label, data) in row:
+                assert len(data.encode("utf-8")) <= 64
 
 
 def test_netc_kb_rows_have_back_button():
     flat = _flat_callbacks()
     assert "netc:menu" in flat
     assert "netc:check" in flat
+
+
+def test_netc_kb_history_and_diag_buttons():
+    flat = _flat_callbacks()
+    for cb in ("netc:hist1", "netc:hist24", "netc:hist7", "netc:diag"):
+        assert cb in flat
+    assert "netc:hist30" not in flat  # hidden until 30d data exists
+
+
+def test_netc_kb_show_30d_adds_button():
+    flat = _flat_callbacks(show30=True)
+    assert "netc:hist30" in flat
+    assert len(flat) == len(set(flat))  # no duplicates
