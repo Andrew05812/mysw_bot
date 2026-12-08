@@ -52,6 +52,13 @@ DEFAULT_ALERT_CONFIG = {
         # configured latency/loss thresholds; UNKNOWN observation is skipped.
         "net_ts_gateway": {"enabled": True, "confirm": 2, "cooldown_sec": 1800},
         # Numeric: value = observation, warn/crit thresholds with hysteresis.
+        # 3.8.1 §8: packet-loss percent of a COMPLETE gateway ping series.
+        # bot.py overrides warn/crit/recover from network_config
+        # (loss_warn_pct / loss_crit_pct) at every alerts tick; confirm=2
+        # means one bad series (e.g. 1 timeout out of 10) never opens an
+        # incident by itself.
+        "net_ts_loss": {"enabled": True, "warn": 20.0, "crit": 50.0,
+                        "recover": 5.0, "confirm": 2, "cooldown_sec": 1800},
         "net_probe_failures": {"enabled": True, "warn": 1, "crit": 2,
                                "recover": 0, "confirm": 2, "cooldown_sec": 1800},
         "net_iface_errors": {"enabled": True, "warn": 50, "crit": 500,

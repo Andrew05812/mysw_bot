@@ -365,6 +365,229 @@ def summarize_tailscale_ping(output: str, peer: str, attempts: int) -> Dict[str,
     return result
 
 
+# ---- Gateway reliability series (spec 3.8.1 section 4) ----------------------
+# The series is N separate `tailscale ping -c 1 --timeout T <peer>` runs.
+# Rationale (tailscale 1.104.7 `ping --help`): the CLI stops early once a
+# direct path is established (--until-direct defaults to true) and shares one
+# verdict per invocation, so a single multi-ping run cannot give honest
+# per-attempt evidence. One process per attempt yields per-attempt RTT and
+# per-attempt path (a series may legitimately switch Direct <-> DERP).
+# Honesty rules:
+#   * RTT of a failed attempt is None, never 0;
+#   * loss is computed only over attempts with a definite result
+#     (ok True/False); "unknown" attempts (CLI missing, garbage output)
+#     are reported separately and never counted as losses;
+#   * a series that stopped early (series timeout) or has too few decided
+#     attempts is INCOMPLETE -> ok=None (UNKNOWN), never 0% loss or "down".
+
+_GW_PEER_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,252})[a-zA-Z0-9]$")
+
+
+@dataclass
+class GatewayAttempt:
+    no: int                          # 1-based attempt number within the series
+    ts: Optional[float]              # wall-clock ts when the attempt finished
+    ok: Optional[bool]               # True=pong, False=fail/timeout, None=no evidence
+    rtt_ms: Optional[float] = None   # None for failed attempts (never 0)
+    error: Optional[str] = None
+    path: Optional[str] = None       # "direct" | "derp" | None (no reply)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"no": self.no, "ts": self.ts, "ok": self.ok,
+                "rtt_ms": self.rtt_ms, "error": self.error, "path": self.path}
+
+
+def classify_ping_output(output: str) -> Dict[str, Any]:
+    """Classify one `tailscale ping -c 1` invocation (single attempt evidence).
+
+    Returns {ok, rtt_ms, error, path}. ok=None when the output carries no
+    evidence at all (CLI missing, empty/garbage) - UNKNOWN, never a failure.
+    """
+    text = str(output or "")
+    stats = parse_tailscale_ping_output(text)
+    if stats["replies"]:
+        lats = stats["latencies_ms"]
+        rtt = round(sum(lats) / len(lats), 1)
+        paths = stats["paths"]
+        if "derp" in paths and "direct" not in paths:
+            path = "derp"
+        elif "direct" in paths:
+            path = "direct"
+        else:
+            path = None
+        return {"ok": True, "rtt_ms": rtt, "error": None, "path": path}
+    if stats["no_reply_evidence"]:
+        return {"ok": False, "rtt_ms": None, "error": "no reply from peer", "path": None}
+    if _TS_TIMEOUT_RE.search(text):
+        return {"ok": False, "rtt_ms": None, "error": "timeout", "path": None}
+    if not text.strip():
+        return {"ok": None, "rtt_ms": None, "error": "no output", "path": None}
+    return {"ok": None, "rtt_ms": None, "error": "unrecognized output", "path": None}
+
+
+def summarize_gateway_series(peer: str, planned: int,
+                             attempts: List[GatewayAttempt],
+                             duration_ms: Optional[float] = None,
+                             stop_reason: Optional[str] = None) -> Dict[str, Any]:
+    """Aggregate per-attempt evidence into a series summary.
+
+    Keys are a superset of summarize_tailscale_ping() (peer/attempts/replies/
+    latency_ms/min/max/loss_pct/path/error/ts) so the existing alert
+    observation builder keeps working, plus attempts_done/failures/unknown/
+    jitter_ms/direct_count/derp_count/path_changes/duration_ms/stop_reason/
+    complete/status.
+    """
+    planned = max(1, int(planned or 1))
+    done = len(attempts)
+    ok_list = [a for a in attempts if a.ok is True]
+    bad_list = [a for a in attempts if a.ok is False]
+    unk_list = [a for a in attempts if a.ok is None]
+    lats = [a.rtt_ms for a in ok_list if a.rtt_ms is not None]
+    direct = sum(1 for a in attempts if a.path == "direct")
+    derp = sum(1 for a in attempts if a.path == "derp")
+    seq = [a.path for a in attempts if a.path in ("direct", "derp")]
+    path_changes = sum(1 for i in range(1, len(seq)) if seq[i] != seq[i - 1])
+
+    result: Dict[str, Any] = {
+        "peer": peer,
+        "attempts": planned,
+        "attempts_done": done,
+        "replies": len(ok_list),
+        "failures": len(bad_list),
+        "unknown": len(unk_list),
+        "latency_ms": round(sum(lats) / len(lats), 1) if lats else None,
+        "min_latency_ms": round(min(lats), 1) if lats else None,
+        "max_latency_ms": round(max(lats), 1) if lats else None,
+        "jitter_ms": round(max(lats) - min(lats), 1) if len(lats) > 1 else None,
+        "loss_pct": None,
+        "path": "unknown",
+        "direct_count": direct,
+        "derp_count": derp,
+        "path_changes": path_changes,
+        "error": None,
+        "ts": _now(),
+        "duration_ms": round(duration_ms, 1) if duration_ms is not None else None,
+        "stop_reason": stop_reason,
+        "complete": done == planned and stop_reason is None,
+        "status": "unknown",
+    }
+    if direct and derp:
+        result["path"] = "mixed"
+    elif direct:
+        result["path"] = "direct"
+    elif derp:
+        result["path"] = "derp"
+
+    # Loss only over decided attempts; unknowns are not failures (3.8.1 §4).
+    decided = len(ok_list) + len(bad_list)
+    if decided:
+        result["loss_pct"] = round(100.0 * len(bad_list) / decided, 1)
+
+    # Insufficient sample -> UNKNOWN, regardless of what few attempts showed.
+    min_decided = min(5, planned)
+    if decided < min_decided or stop_reason is not None or done == 0:
+        result["ok"] = None
+        result["status"] = "incomplete" if (stop_reason is not None or done < planned) else "unknown"
+        if unk_list and not bad_list and not ok_list:
+            errs = sorted({a.error for a in unk_list if a.error})
+            if errs:
+                result["error"] = ("no usable output: " + "; ".join(errs))[:100]
+        return result
+
+    if not ok_list:
+        result["ok"] = False
+        result["status"] = "down"
+        errs = sorted({a.error for a in bad_list if a.error})
+        result["error"] = "; ".join(errs)[:100] or "no reply from peer"
+    elif not bad_list and not unk_list:
+        result["ok"] = True
+        result["status"] = "ok"
+    else:
+        # Reachable but degraded: losses and/or unknown attempts alongside replies.
+        result["ok"] = True
+        result["status"] = "degraded"
+        if unk_list:
+            errs = sorted({a.error for a in unk_list if a.error})
+            if errs:
+                result["error"] = ("partial: " + "; ".join(errs))[:100]
+    return result
+
+
+def run_gateway_ping_series(peer: str, gw_cfg: Dict[str, Any], run_cmd,
+                            sleep=time.sleep) -> Dict[str, Any]:
+    """Blocking series runner (spec 3.8.1 §4). Call via asyncio.to_thread.
+
+    run_cmd(command: str, timeout_sec: int) -> str: injectable host wrapper
+    (bot.py adapts host_run; tests inject a fake - no real network here).
+    sleep: injectable pause between attempts (tests pass a no-op).
+
+    The peer is re-validated here (defense in depth: config is DATA, and a
+    hand-edited file must never reach the shell). All other interpolations
+    are ints/floats, so no shell metacharacters can enter the command.
+    """
+    gw_cfg = gw_cfg or {}
+    if not isinstance(peer, str) or not _GW_PEER_RE.match(peer):
+        return summarize_gateway_series(str(peer)[:64], 1, [], stop_reason="invalid peer")
+    try:
+        planned = int(gw_cfg.get("attempts", 10))
+    except (TypeError, ValueError):
+        planned = 10
+    planned = max(2, min(20, planned))
+    try:
+        per_attempt = float(gw_cfg.get("timeout_sec", 5.0))
+    except (TypeError, ValueError):
+        per_attempt = 5.0
+    per_attempt = max(1.0, min(30.0, per_attempt))
+    try:
+        interval = float(gw_cfg.get("interval_sec", 1.0))
+    except (TypeError, ValueError):
+        interval = 1.0
+    interval = max(0.0, min(10.0, interval))
+    try:
+        series_timeout = float(gw_cfg.get("series_timeout_sec", 90.0))
+    except (TypeError, ValueError):
+        series_timeout = 90.0
+    series_timeout = max(10.0, min(600.0, series_timeout))
+
+    attempts: List[GatewayAttempt] = []
+    stop_reason: Optional[str] = None
+    t0 = time.monotonic()
+    for i in range(1, planned + 1):
+        remaining = series_timeout - (time.monotonic() - t0)
+        if remaining <= 0:
+            stop_reason = "series_timeout"
+            break
+        wall = min(int(per_attempt) + 5, max(1, int(remaining) + 1))
+        cmd = (f"timeout {wall} tailscale ping -c 1 "
+               f"--timeout {per_attempt:g}s {peer}")
+        try:
+            out = run_cmd(cmd, wall)
+        except Exception as e:  # host/SSH error: evidence-free attempt, not a loss
+            out = ""
+            cls = {"ok": None, "rtt_ms": None,
+                   "error": f"run error: {type(e).__name__}"[:60], "path": None}
+        else:
+            cls = classify_ping_output(out)
+        attempts.append(GatewayAttempt(no=i, ts=_now(), ok=cls["ok"],
+                                       rtt_ms=cls["rtt_ms"], error=cls["error"],
+                                       path=cls["path"]))
+        if i < planned:
+            left = series_timeout - (time.monotonic() - t0)
+            nap = min(interval, max(0.0, left))
+            if nap > 0:
+                sleep(nap)
+            if series_timeout - (time.monotonic() - t0) <= 0:
+                stop_reason = "series_timeout"
+    duration_ms = (time.monotonic() - t0) * 1000.0
+    result = summarize_gateway_series(peer, planned, attempts,
+                                      duration_ms=duration_ms,
+                                      stop_reason=stop_reason)
+    # Per-attempt detail for history storage (3.8.1 §5). Additive key: the
+    # alert observation builder and UI never read it.
+    result["attempts_detail"] = [a.to_dict() for a in attempts]
+    return result
+
+
 # Layered connectivity states (spec 3.7.0 section 3).
 ST_UNKNOWN = "UNKNOWN"
 ST_INTERFACE_DOWN = "INTERFACE_DOWN"

@@ -39,6 +39,7 @@ NET_ALERT_RULES = (
     "net_tailscale",
     "net_cloud_peer",
     "net_ts_gateway",
+    "net_ts_loss",
     "net_probe_failures",
     "net_iface_errors",
 )
@@ -212,6 +213,29 @@ def net_ts_gateway_obs(gw_summary: Any, gw_cfg: Any) -> Optional[bool]:
     return True
 
 
+def net_ts_loss_obs(gw_summary: Any) -> Optional[float]:
+    """Packet-loss percent of a COMPLETE gateway series (3.8.1 §8).
+
+    Numeric observation for the engine's net_ts_loss rule (warn/crit from
+    network_config loss_warn_pct / loss_crit_pct, applied by bot.py).
+
+    UNKNOWN (None) when: summary missing; the series is INCOMPLETE (stopped
+    early or partial — loss over a truncated sample would be misleading);
+    or loss_pct is not a number (e.g. an all-UNKNOWN series, where loss is
+    genuinely unknown — never fabricated 0%). One timeout out of 10 yields
+    10.0, below the default warn=20: the engine's confirm=2 then requires
+    two consecutive bad series before any incident opens.
+    """
+    if not isinstance(gw_summary, dict):
+        return None
+    if gw_summary.get("complete") is not True:
+        return None
+    loss = gw_summary.get("loss_pct")
+    if not isinstance(loss, (int, float)):
+        return None
+    return float(loss)
+
+
 def net_probe_failures_obs(verdict: Any, probes: Any) -> Optional[int]:
     """Count of distinct targets whose probes all failed.
 
@@ -285,6 +309,7 @@ def observations(verdict: Any = None, probes: Any = None,
         "net_tailscale": net_tailscale_obs(tailscale),
         "net_cloud_peer": net_cloud_peer_obs(tailscale, critical_cfg),
         "net_ts_gateway": net_ts_gateway_obs(gw_summary, gw_cfg),
+        "net_ts_loss": net_ts_loss_obs(gw_summary),
         "net_probe_failures": net_probe_failures_obs(verdict, probes),
         "net_iface_errors": net_iface_errors_obs(interfaces, counters_prev, counters_curr),
     }

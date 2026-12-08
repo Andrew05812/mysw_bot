@@ -234,6 +234,66 @@ def test_iface_errors_no_tracked_ifaces_is_none():
     assert na.net_iface_errors_obs(IFACES, prev, curr) is None
 
 
+# ---- net_ts_loss (3.8.1 §8): numeric loss rule on the existing engine ------
+
+def _gw(loss, complete=True):
+    return {"ok": True, "complete": complete, "loss_pct": loss}
+
+
+def test_ts_loss_obs_requires_complete_series():
+    # INCOMPLETE (busy-guard/stopped) series would understate loss -> UNKNOWN.
+    assert na.net_ts_loss_obs(None) is None
+    assert na.net_ts_loss_obs("x") is None
+    assert na.net_ts_loss_obs(_gw(30.0, complete=False)) is None
+
+
+def test_ts_loss_obs_unknown_loss_is_none_not_zero():
+    # All-UNKNOWN series: loss is genuinely unknown, never fabricated 0%.
+    assert na.net_ts_loss_obs(_gw(None)) is None
+    assert na.net_ts_loss_obs(_gw("10%")) is None
+    assert na.net_ts_loss_obs({}) is None
+
+
+def test_ts_loss_obs_complete_numeric_series():
+    assert na.net_ts_loss_obs(_gw(10.0)) == 10.0
+    assert na.net_ts_loss_obs(_gw(0)) == 0.0
+    assert na.net_ts_loss_obs(_gw(100.0)) == 100.0
+
+
+def test_engine_net_ts_loss_single_bad_series_no_incident():
+    eng = alert_engine.AlertEngine({})
+    # 1 timeout out of 10 = 10.0, below warn=20: never opens an incident,
+    # even when repeated.
+    assert eng.evaluate("net_ts_loss", 10.0, 100) == []
+    assert eng.evaluate("net_ts_loss", 10.0, 400) == []
+    assert eng.active_incidents() == []
+    # UNKNOWN never flips state.
+    assert eng.evaluate("net_ts_loss", None, 700) == []
+    assert eng.active_incidents() == []
+
+
+def test_engine_net_ts_loss_crit_confirm_and_recover():
+    eng = alert_engine.AlertEngine({})
+    # 60.0 >= crit=50: confirm=2 -> first sample alone is not an alert.
+    assert eng.evaluate("net_ts_loss", 60.0, 100) == []
+    evs = eng.evaluate("net_ts_loss", 60.0, 400)
+    assert len(evs) == 1 and evs[0]["type"] == "alert" and evs[0]["level"] == 2
+    assert eng.active_incidents() == ["net_ts_loss"]
+    # Hysteresis band (recover=5 .. warn=20): level kept, no spam.
+    assert eng.evaluate("net_ts_loss", 15.0, 700) == []
+    # Recovery at 0.0 <= recover.
+    evs = eng.evaluate("net_ts_loss", 0.0, 1000)
+    assert len(evs) == 1 and evs[0]["type"] == "recovery"
+    assert eng.active_incidents() == []
+
+
+def test_engine_net_ts_loss_warn_level():
+    eng = alert_engine.AlertEngine({})
+    assert eng.evaluate("net_ts_loss", 30.0, 100) == []  # confirm=2
+    evs = eng.evaluate("net_ts_loss", 30.0, 400)
+    assert len(evs) == 1 and evs[0]["level"] == 1
+
+
 # ---- integration with the existing AlertEngine ------------------------------
 
 def test_engine_net_rules_confirm_and_recover():

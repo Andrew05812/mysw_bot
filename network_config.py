@@ -42,20 +42,33 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "latency_crit_ms": 800.0,
         "min_https_ok": 1,
     },
-    # 3.7.1 gateway diagnostics (tailscale ping to the gateway peer).
+    # 3.7.1 gateway diagnostics, extended by 3.8.1 into a reliability series.
     # Threshold rationale: DERP relay measured 102-135 ms (2026-12-06);
     # warn 200 ms tolerates normal DERP jitter, crit 500 ms means a real
-    # degradation. Attempts are bounded (2-8) so one tick stays cheap.
+    # degradation. The series is N separate `tailscale ping -c 1` runs so each
+    # attempt has honest per-attempt RTT/path (no early-stop, no shared path).
     # UNKNOWN (CLI missing / no replies) never maps to 0 ms or 0% loss.
     "tailscale_gateway": {
         "enabled": True,
         "peer": "mysw-gw",
-        "timeout_sec": 15.0,
-        "attempts": 3,
+        # Per-attempt timeout passed to `tailscale ping --timeout` (3.8.1:
+        # was a whole-command wall-clock timeout in 3.7.x).
+        "timeout_sec": 5.0,
+        # Standard sample size; bounded so one 300 s tick stays cheap.
+        "attempts": 10,
+        # Pause between attempts (seconds) to spread the series in time.
+        "interval_sec": 1.0,
+        # Hard cap on the whole series wall clock (seconds). When hit, the
+        # series stops and reports attempts_done < attempts honestly.
+        "series_timeout_sec": 90.0,
         "latency_warn_ms": 200.0,
         "latency_crit_ms": 500.0,
         "loss_warn_pct": 20.0,
         "loss_crit_pct": 50.0,
+    },
+    # 3.8.1: probe history retention (SQLite, same metrics.db file).
+    "history": {
+        "retention_days": 30,
     },
     "critical": {
         "interfaces": ["wlp3s0"],
@@ -163,12 +176,20 @@ def validate_config(raw: Any) -> Dict[str, Any]:
     peer = gw.get("peer")
     if _safe_hostname(peer):
         cfg["tailscale_gateway"]["peer"] = peer
-    cfg["tailscale_gateway"]["timeout_sec"] = _num(gw.get("timeout_sec"), 15.0, 3.0, 60.0)
-    cfg["tailscale_gateway"]["attempts"] = _int_in(gw.get("attempts"), 3, 2, 8)
+    # 3.8.1: a legacy 3.7.x config carries timeout_sec=15 (whole-command) and
+    # attempts=3 (old default). Both are reinterpreted for the per-attempt
+    # series; 15 s per attempt is legal but slow, so clamp to the sane band.
+    cfg["tailscale_gateway"]["timeout_sec"] = _num(gw.get("timeout_sec"), 5.0, 1.0, 30.0)
+    cfg["tailscale_gateway"]["attempts"] = _int_in(gw.get("attempts"), 10, 2, 20)
+    cfg["tailscale_gateway"]["interval_sec"] = _num(gw.get("interval_sec"), 1.0, 0.0, 10.0)
+    cfg["tailscale_gateway"]["series_timeout_sec"] = _num(gw.get("series_timeout_sec"), 90.0, 10.0, 600.0)
     cfg["tailscale_gateway"]["latency_warn_ms"] = _num(gw.get("latency_warn_ms"), 200.0, 10.0, 10000.0)
     cfg["tailscale_gateway"]["latency_crit_ms"] = _num(gw.get("latency_crit_ms"), 500.0, 50.0, 30000.0)
     cfg["tailscale_gateway"]["loss_warn_pct"] = _num(gw.get("loss_warn_pct"), 20.0, 0.0, 100.0)
     cfg["tailscale_gateway"]["loss_crit_pct"] = _num(gw.get("loss_crit_pct"), 50.0, 0.0, 100.0)
+
+    hist = raw.get("history") if isinstance(raw.get("history"), dict) else {}
+    cfg["history"]["retention_days"] = _int_in(hist.get("retention_days"), 30, 1, 365)
 
     crit = raw.get("critical") if isinstance(raw.get("critical"), dict) else {}
     ifaces = _safe_list(crit.get("interfaces"), _IFACE_RE, 8)

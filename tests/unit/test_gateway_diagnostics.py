@@ -1,10 +1,15 @@
-"""Unit tests for tailscale gateway diagnostics (3.7.1 section 4).
+"""Unit tests for tailscale gateway diagnostics (3.7.1 section 4, extended
+by 3.8.1 section 4: reliability series of N single-ping attempts).
 
 Focus: honesty. CLI missing, empty output or no replies without evidence
 must yield UNKNOWN (ok=None / observation None), never 0 ms / 0% loss /
-healthy. Engine rule net_ts_gateway must preserve state on UNKNOWN.
+healthy. Unknown attempts are never counted as failures. Insufficient
+decided samples yield UNKNOWN, not "down". Engine rule net_ts_gateway must
+preserve state on UNKNOWN.
 No host access, no Telegram API - all I/O is monkeypatched.
 """
+import asyncio
+
 import network_alerts as na
 import network_config
 import network_diagnostics as nd
@@ -14,7 +19,9 @@ from alert_engine import AlertEngine
 import bot
 
 GW_CFG = {
-    "enabled": True, "peer": "mysw-gw", "timeout_sec": 15.0, "attempts": 3,
+    "enabled": True, "peer": "mysw-gw",
+    "timeout_sec": 5.0, "attempts": 10, "interval_sec": 1.0,
+    "series_timeout_sec": 90.0,
     "latency_warn_ms": 200.0, "latency_crit_ms": 500.0,
     "loss_warn_pct": 20.0, "loss_crit_pct": 50.0,
 }
@@ -120,53 +127,219 @@ def test_summarize_unknown_on_missing_cli():
         assert r["loss_pct"] is None
 
 
-# ---- bot._netc_gateway_ping (host_run monkeypatched) -----------------------
+# ---- bot._netc_gateway_series (host_run monkeypatched) ----------------------
 
-def test_gateway_ping_uses_bounded_command(monkeypatch):
-    seen = {}
-
-    def fake_host_run(cmd, timeout=None):
-        seen["cmd"] = cmd
-        return PING_OK_DERP
-
-    monkeypatch.setattr(bot, "host_run", fake_host_run)
-    r = bot._netc_gateway_ping(GW_CFG)
-    assert r["ok"] is True
-    assert "tailscale ping" in seen["cmd"]
-    assert "-c 3" in seen["cmd"]
-    assert seen["cmd"].rstrip().endswith("mysw-gw")
+PING_OK_DIRECT_ONE = (
+    "pong from mysw-gw (100.116.216.113:41641) "
+    "via 100.116.158.118:41641 in 1.2 ms"
+)
+PING_OK_DERP_ONE = "pong from mysw-gw (100.116.216.113:41641) via derp(hel) in 102ms"
 
 
-def test_gateway_ping_unknown_on_ssh_error(monkeypatch):
+def _fake_runner(outputs):
+    """host_run fake: returns outputs[i] per call, last one repeats."""
+    calls = []
+
+    def fake(cmd, timeout=None):
+        calls.append(cmd)
+        return outputs[min(len(calls) - 1, len(outputs) - 1)]
+
+    return fake, calls
+
+
+def test_gateway_series_single_ping_per_attempt(monkeypatch):
+    fake, calls = _fake_runner([PING_OK_DIRECT_ONE])
+    monkeypatch.setattr(bot, "host_run", fake)
+    r = asyncio.run(bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0}))
+    assert r["ok"] is True and r["status"] == "ok"
+    assert r["attempts_done"] == 10 and r["replies"] == 10
+    assert r["loss_pct"] == 0.0 and r["complete"] is True
+    assert r["path"] == "direct"
+    assert len(calls) == 10
+    for cmd in calls:
+        assert "tailscale ping -c 1" in cmd      # one ping per invocation
+        assert "--timeout 5s" in cmd             # per-attempt timeout, not wall
+        assert cmd.startswith("timeout ")        # outer wall-clock guard
+        assert cmd.rstrip().endswith("mysw-gw")  # peer last, validated
+
+
+def test_gateway_series_partial_loss_is_honest(monkeypatch):
+    outs = [PING_OK_DIRECT_ONE] * 7 + [PING_NO_REPLY] * 3
+    fake, _ = _fake_runner(outs)
+    monkeypatch.setattr(bot, "host_run", fake)
+    r = asyncio.run(bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0}))
+    assert r["replies"] == 7
+    assert r["failures"] == 3 and r["unknown"] == 0
+    assert r["loss_pct"] == 30.0                 # 3/10, not hidden
+    assert r["ok"] is True and r["status"] == "degraded"
+
+
+def test_gateway_series_one_timeout_of_ten_is_honest_loss(monkeypatch):
+    # §11 "1/10": one timeout out of 10 -> exactly 10% loss, degraded, and
+    # the numeric observation feeds the engine (below default warn=20).
+    outs = [PING_OK_DIRECT_ONE] * 9 + [PING_NO_REPLY]
+    fake, _ = _fake_runner(outs)
+    monkeypatch.setattr(bot, "host_run", fake)
+    r = asyncio.run(bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0}))
+    assert r["replies"] == 9 and r["failures"] == 1 and r["unknown"] == 0
+    assert r["loss_pct"] == 10.0
+    assert r["ok"] is True and r["status"] == "degraded"
+    assert na.net_ts_loss_obs(r) == 10.0              # numeric rule input
+    assert na.net_ts_gateway_obs(r, GW_CFG) is True   # 10% < warn: informational
+
+
+def test_gateway_series_half_loss_at_crit(monkeypatch):
+    # §11 "5/10": 50% loss sits exactly at the crit threshold (>= crit).
+    outs = [PING_OK_DIRECT_ONE] * 5 + [PING_NO_REPLY] * 5
+    fake, _ = _fake_runner(outs)
+    monkeypatch.setattr(bot, "host_run", fake)
+    r = asyncio.run(bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0}))
+    assert r["replies"] == 5 and r["failures"] == 5 and r["loss_pct"] == 50.0
+    assert r["ok"] is True and r["status"] == "degraded"
+    assert na.net_ts_loss_obs(r) == 50.0
+    assert na.net_ts_gateway_obs(r, GW_CFG) is False  # loss >= crit -> False
+
+
+def test_gateway_series_jitter_and_per_attempt_rtt(monkeypatch):
+    # §11: jitter = max - min of successful RTTs; every decided attempt keeps
+    # its own rtt in attempts_detail (no averaged-away data).
+    a = ("pong from mysw-gw (100.116.216.113:41641) "
+         "via 100.116.158.118:41641 in 1.2 ms")
+    b = ("pong from mysw-gw (100.116.216.113:41641) "
+         "via 100.116.158.118:41641 in 50.0 ms")
+    fake, _ = _fake_runner([a, b] * 5)
+    monkeypatch.setattr(bot, "host_run", fake)
+    r = asyncio.run(bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0}))
+    assert r["min_latency_ms"] == 1.2 and r["max_latency_ms"] == 50.0
+    assert r["jitter_ms"] == 48.8
+    assert r["latency_ms"] == 25.6
+    detail = r["attempts_detail"]
+    assert [x["rtt_ms"] for x in detail] == [1.2, 50.0] * 5
+
+
+def test_gateway_series_all_down(monkeypatch):
+    fake, _ = _fake_runner([PING_NO_REPLY])
+    monkeypatch.setattr(bot, "host_run", fake)
+    r = asyncio.run(bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0}))
+    assert r["ok"] is False and r["status"] == "down"
+    assert r["loss_pct"] == 100.0 and r["failures"] == 10
+    assert r["latency_ms"] is None               # never 0 ms
+
+
+def test_gateway_series_cli_missing_is_unknown(monkeypatch):
+    monkeypatch.setattr(bot, "host_run", lambda cmd, timeout=None: "")
+    r = asyncio.run(bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0}))
+    assert r["ok"] is None                       # UNKNOWN, not "down"
+    assert r["loss_pct"] is None                 # not 0%, not 100%
+    assert r["status"] == "unknown"
+    assert r["unknown"] == 10 and r["failures"] == 0
+    assert "no usable output" in (r["error"] or "")
+
+
+def test_gateway_series_ssh_error_is_unknown(monkeypatch):
     monkeypatch.setattr(bot, "host_run",
                         lambda cmd, timeout=None: "❌ SSH error: refused")
-    r = bot._netc_gateway_ping(GW_CFG)
+    r = asyncio.run(bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0}))
+    assert r["ok"] is None and r["unknown"] == 10
+
+
+def test_gateway_series_runner_exception_is_not_failure(monkeypatch):
+    def boom(cmd, timeout=None):
+        raise RuntimeError("host unreachable")
+
+    monkeypatch.setattr(bot, "host_run", boom)
+    r = asyncio.run(bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0}))
     assert r["ok"] is None
+    assert r["failures"] == 0 and r["unknown"] == 10  # no evidence != loss
+    assert "run error" in (r["error"] or "")
 
 
-def test_gateway_ping_rejects_bad_peer(monkeypatch):
-    seen = {}
+def test_gateway_series_insufficient_sample_is_unknown(monkeypatch):
+    # 2 pongs + 8 timeouts: decided >= 5 -> honest loss, still degraded.
+    # Below min(5, planned) decided the result must be UNKNOWN, not "down".
+    outs = ([PING_OK_DIRECT_ONE, PING_NO_REPLY] * 2
+            + ["timeout: no response from host"] * 6)
+    fake, _ = _fake_runner(outs)
+    monkeypatch.setattr(bot, "host_run", fake)
+    r = asyncio.run(bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0}))
+    assert r["failures"] == 8 and r["replies"] == 2
+    assert r["ok"] is True and r["status"] == "degraded"
+    assert r["loss_pct"] == 80.0
 
-    def fake_host_run(cmd, timeout=None):
-        seen["cmd"] = cmd
-        return ""
+    # planned=10 but only 2 decided attempts total -> UNKNOWN
+    outs2 = [PING_OK_DIRECT_ONE, PING_NO_REPLY] + [""] * 8
+    fake2, _ = _fake_runner(outs2)
+    monkeypatch.setattr(bot, "host_run", fake2)
+    r2 = asyncio.run(bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0}))
+    assert r2["failures"] == 1 and r2["replies"] == 1 and r2["unknown"] == 8
+    assert r2["ok"] is None                      # decided=2 < 5 -> UNKNOWN
+    assert r2["status"] == "unknown"
+    assert r2["loss_pct"] == 50.0                # shown but not acted upon
 
-    monkeypatch.setattr(bot, "host_run", fake_host_run)
-    bot._netc_gateway_ping({**GW_CFG, "peer": "bad; rm -rf /"})
-    assert seen["cmd"].rstrip().endswith("mysw-gw")
+
+def test_gateway_series_path_switch_direct_to_derp(monkeypatch):
+    outs = [PING_OK_DIRECT_ONE] * 5 + [PING_OK_DERP_ONE] * 5
+    fake, _ = _fake_runner(outs)
+    monkeypatch.setattr(bot, "host_run", fake)
+    r = asyncio.run(bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0}))
+    assert r["path"] == "mixed"                  # path changes per attempt
+    assert r["direct_count"] == 5 and r["derp_count"] == 5
+    assert r["path_changes"] == 1                # switch happened once
 
 
-def test_gateway_ping_clamps_attempts_and_timeout(monkeypatch):
-    seen = {}
+def test_gateway_series_rejects_bad_peer_without_fallback(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bot, "host_run",
+                        lambda cmd, timeout=None: calls.append(cmd) or "")
+    r = asyncio.run(bot._netc_gateway_series(
+        {**GW_CFG, "peer": "bad; rm -rf /", "interval_sec": 0.0}))
+    assert calls == []                           # no command ever executed
+    assert r["ok"] is None
+    assert r["stop_reason"] == "invalid peer"    # no silent mysw-gw fallback
 
-    def fake_host_run(cmd, timeout=None):
-        seen["cmd"] = cmd
-        return ""
 
-    monkeypatch.setattr(bot, "host_run", fake_host_run)
-    bot._netc_gateway_ping({**GW_CFG, "attempts": 99, "timeout_sec": 999})
-    assert "-c 8" in seen["cmd"]
-    assert seen["cmd"].startswith("timeout 60 ")
+def test_gateway_series_busy_guard(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bot, "host_run",
+                        lambda cmd, timeout=None: calls.append(cmd) or "")
+
+    async def go():
+        async with bot._netc_gw_series_lock:
+            return await bot._netc_gateway_series({**GW_CFG, "interval_sec": 0.0})
+
+    r = asyncio.run(go())
+    assert r.get("error") == "probe already running"
+    assert r["ok"] is None and r["complete"] is False
+    assert calls == []
+
+
+def test_gateway_series_series_timeout_stops_honestly(monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(nd.time, "monotonic", lambda: clock["t"])
+    calls = []
+
+    def slow_run(cmd, timeout=None):
+        calls.append(cmd)
+        clock["t"] += 30.0                       # each attempt eats the budget
+        return PING_OK_DIRECT_ONE
+
+    monkeypatch.setattr(bot, "host_run", slow_run)
+    r = asyncio.run(bot._netc_gateway_series(
+        {**GW_CFG, "interval_sec": 0.0, "series_timeout_sec": 10.0}))
+    assert r["stop_reason"] == "series_timeout"
+    assert r["attempts_done"] == 1               # honest: not 10 of 10
+    assert r["complete"] is False
+    assert r["ok"] is None                       # incomplete -> UNKNOWN
+    assert len(calls) == 1
+
+
+def test_gateway_series_clamps_attempts_and_timeout(monkeypatch):
+    fake, calls = _fake_runner([""])
+    monkeypatch.setattr(bot, "host_run", fake)
+    r = asyncio.run(bot._netc_gateway_series(
+        {**GW_CFG, "attempts": 99, "timeout_sec": 999, "interval_sec": 0.0}))
+    assert len(calls) == 20                      # attempts clamped to 20
+    assert "--timeout 30s" in calls[0]           # per-attempt clamped to 30
 
 
 # ---- net_ts_gateway_obs ----------------------------------------------------
@@ -247,22 +420,43 @@ def test_config_defaults():
     gw = cfg["tailscale_gateway"]
     assert gw["peer"] == "mysw-gw"
     assert gw["enabled"] is True
-    assert gw["attempts"] == 3
+    assert gw["attempts"] == 10              # 3.8.1 standard sample size
+    assert gw["timeout_sec"] == 5.0          # per-attempt, not whole-series
+    assert gw["interval_sec"] == 1.0
+    assert gw["series_timeout_sec"] == 90.0
     assert gw["latency_warn_ms"] < gw["latency_crit_ms"]
     assert gw["loss_warn_pct"] <= gw["loss_crit_pct"]
+    assert cfg["history"]["retention_days"] == 30
 
 
 def test_config_validation_clamps_and_filters():
     cfg = network_config.validate_config({"tailscale_gateway": {
         "peer": "bad; echo pwn", "attempts": 999, "timeout_sec": -5,
         "latency_warn_ms": "abc", "enabled": "yes",
+        "interval_sec": -1, "series_timeout_sec": 10 ** 6,
     }})
     gw = cfg["tailscale_gateway"]
     assert gw["peer"] == "mysw-gw"          # bad hostname -> default
-    assert gw["attempts"] == 8               # clamped to upper bound
-    assert gw["timeout_sec"] == 3.0          # clamped to lower bound
+    assert gw["attempts"] == 20              # clamped to upper bound
+    assert gw["timeout_sec"] == 1.0          # clamped to lower bound
     assert gw["latency_warn_ms"] == 200.0    # garbage -> default
     assert gw["enabled"] is True             # non-bool -> default
+    assert gw["interval_sec"] == 0.0         # clamped to lower bound
+    assert gw["series_timeout_sec"] == 600.0 # clamped to upper bound
+
+
+def test_config_legacy_37x_config_stays_valid():
+    # A 3.7.x config on disk (timeout_sec=15 whole-command, attempts=3) must
+    # load without errors and be reinterpreted for the 3.8.1 per-attempt series.
+    cfg = network_config.validate_config({
+        "tailscale_gateway": {"peer": "mysw-gw", "timeout_sec": 15.0,
+                              "attempts": 3},
+    })
+    gw = cfg["tailscale_gateway"]
+    assert gw["timeout_sec"] == 15.0
+    assert gw["attempts"] == 3
+    assert gw["interval_sec"] == 1.0          # new key filled by default
+    assert gw["series_timeout_sec"] == 90.0
 
 
 # ---- network_ui.render_gateway ----------------------------------------------
