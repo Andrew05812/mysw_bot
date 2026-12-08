@@ -80,6 +80,24 @@ UPDATE auth_sessions SET revoked=1, revoked_at=? WHERE revoked=0
 
 ## Production-деплой
 
-Статус: PLANNED — деплой проверенного SHA через `/usr/local/sbin/mybot-deploy`
-(гейт httpx-пробой), пост-проверки по чеклисту `production-validation.md`.
-Production-пароль при этом не меняется и в smoke-тестах не используется.
+Статус: **VERIFIED** (08.12.2026 14:43 UTC).
+
+- Деплой через `/usr/local/sbin/mybot-deploy` (systemd `mybot-deploy.service`),
+  с первой попытки после httpx-гейта (`TELEGRAM_API: OK True`).
+- Итоговый SHA main: `c5bc5cc1d87a0d2d01774b0ecdce7127f22e45e2`;
+  образ `mybot:c5bc5cc1d87a` = точный SHA проверенного main (code-коммит
+  `d0b826a`, поверх него docs-коммит `c5bc5cc`).
+- Контейнер `mybot`: running, RestartCount=0; post-checks
+  `HOST_SSH: MYBOT_SSH_OK`, `TELEGRAM_API: OK`; логи 30 мин — 0
+  traceback/CRITICAL, «🚀 Бот запущен!».
+- Фикс в production-коде подтверждён: `security_store.py` содержит
+  revoke-операцию (`sessions_revoked`), `bot.py:5912` — исправленный
+  User-Agent Worker-заголовков (`mysw-telegram-bot/1.0`).
+- Данные сохранены: `samples` = 547 строк (до деплоя было 485 — история
+  мониторинга только растёт), `password_credentials` = 1 строка
+  (production-пароль не менялся).
+- Rollback-точка: `mybot-rollback-20261208T144309Z-2457877` ( exited,
+  предыдущая версия a8c6a30); retention keep 3.
+- Production-пароль в smoke-тестах не использовался и не менялся.
+- Модель доступа подтверждена владельцем вручную: оба Telegram-аккаунта
+  вошли общим паролем и получили полный доступ (до деплоя фикса).

@@ -58,3 +58,23 @@ Production работает на 3.8.0 (образ `mybot:6cb63371840a`, деп�
 остались 5 ручных проверок владельцем (вход по паролю, отказы,
 Network Center) — до них статус «deployed, pending owner validation».
 Точка отката: `mybot-rollback-20261208T093032Z-2307320`.
+
+## Addendum: послерелизный фикс сессий (08.12.2026 14:43 UTC)
+
+- Известное ограничение #3 («смена пароля не отзывает сессии»)
+  ИСПРАВЛЕНО: `set_password()` атомарно отзывает ВСЕ сессии всех
+  аккаунтов в той же транзакции, что и upsert креденшела. Детали,
+  9 групп тестов (16 новых, всего 545 passed) и аудит авторизации —
+  `session-revocation-fix.md`.
+- Коммиты: `d0b826a` (code+tests), `c5bc5cc` (docs); CI run 48084421070
+  — green (Python tests, Worker tests).
+- Редиплой через `mybot-deploy` с первой попытки: итоговый SHA main
+  `c5bc5cc1d87a0d2d01774b0ecdce7127f22e45e2`, образ
+  `mybot:c5bc5cc1d87a`, контейнер running, RestartCount=0, логи без
+  traceback, `samples`=547 (история целая), rollback-точка
+  `mybot-rollback-20261208T144309Z-2457877`.
+- Ручная проверка владельца: вход обоих Telegram-аккаунтов общим
+  паролем → полный доступ (п.13 чеклиста `production-validation.md`
+  закрыт). Production-пароль не менялся.
+- Production: актуальный образ — `mybot:c5bc5cc1d87a` (строки выше с
+  `mybot:6cb63371840a` — историческое состояние первого деплоя).
