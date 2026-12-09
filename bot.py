@@ -40,6 +40,7 @@ import infra_store
 import storage_ui
 import bot_health
 import action_registry
+import access_center
 from datetime import datetime, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
@@ -419,6 +420,30 @@ _bot_health_state = {
     "loop_lag_ms": None, "loop_lag_ts": None,
     "sqlite": None, "sqlite_ts": None,
 }
+
+# ---- Access Center (этап 5.3: SSH-сертификаты, реестр устройств) ------------
+# Конфигурация только из окружения (репозиторий публичный — ничего не
+# захардкожено): SWBOT_OPS_HOST пуст -> функция честно показывает
+# «центр не настроен». Канал — выделенный ключ swbot_ops + forced-command
+# обёртка swbot-ops на VPS (whitelist операций; второй реестр не создаётся).
+ACC_OPS_HOST = os.environ.get("SWBOT_OPS_HOST", "").strip()
+ACC_OPS_USER = os.environ.get("SWBOT_OPS_USER", "adelf").strip() or "adelf"
+ACC_OPS_KEY = os.environ.get("SWBOT_OPS_KEY", "/run/secrets/swbot_ops_key").strip()
+ACC_STATE_FILE = os.path.join(DATA_DIR, "acc_events_state.json")
+_ACC_GUARD = access_center.AccGuard()
+_ACC_PENDING = access_center.PendingTargets()
+_acc_ops_cache = None
+
+
+def _acc_ops():
+    """Ленивая сборка канала VPS; None если SWBOT_OPS_HOST не задан."""
+    global _acc_ops_cache
+    if not ACC_OPS_HOST:
+        return None
+    if _acc_ops_cache is None:
+        _acc_ops_cache = access_center.VpsOps(
+            ACC_OPS_HOST, ACC_OPS_USER, ACC_OPS_KEY)
+    return _acc_ops_cache
 
 # ---- Ops Action Registry (3.9.0, §4/§13) ----------------------------------
 # Default-deny allowlist for container/service control. The allowlist file
@@ -3385,6 +3410,252 @@ async def security_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(**_sec_text(text, _sec_kb(rows)))
 
 
+# ---- Access Center handlers (этап 5.3) --------------------------------------
+
+async def acc_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Открывает главный экран центра доступа (статус с реального VPS)."""
+    if not user_is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ Доступ запрещен.")
+        return
+    ops = _acc_ops()
+    if ops is None:
+        text, rows = access_center.not_configured_screen()
+        await update.message.reply_text(**_sec_text(text, _sec_kb(rows)))
+        return
+    msg = await update.message.reply_text("⏳ Проверяю центр доступа...")
+    res = await asyncio.to_thread(ops.status)
+    if res.get("ok"):
+        text, rows = access_center.status_screen(res)
+    else:
+        text, rows = access_center.error_screen(res.get("error"))
+    try:
+        await msg.edit_text(**_sec_text(text, _sec_kb(rows)))
+    except Exception:
+        await update.message.reply_text(**_sec_text(text, _sec_kb(rows)))
+
+
+async def _acc_edit(q, text, rows):
+    """Правка сообщения по образцу вложенного edit() из callback() (этап 5.3).
+
+    Те же три попытки, тот же фолбэк «parse entities» -> plain text, тот же
+    delete+reply при фатальной ошибке. rows — список рядов (label, callback).
+    """
+    text = fit_message(text)
+    kb = [[InlineKeyboardButton(t, callback_data=c) for t, c in row]
+          for row in rows] if rows else None
+    markup = InlineKeyboardMarkup(kb) if kb else None
+    for attempt in range(3):
+        try:
+            await q.edit_message_text(text, parse_mode="Markdown",
+                                      reply_markup=markup)
+            return
+        except Exception as exc:
+            reason = str(exc)
+            if "Message is not modified" in reason:
+                return
+            if "parse entities" in reason.lower():
+                try:
+                    await q.edit_message_text(text, reply_markup=markup)
+                    return
+                except Exception as plain_exc:
+                    exc = plain_exc
+            if not is_transient_telegram_error(exc):
+                break
+        await asyncio.sleep(0.5 * (attempt + 1))
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+    await q.message.reply_text(text, reply_markup=markup)
+
+
+def _acc_device_of(text):
+    """device_id из вывода swcert show (для кнопки отзыва устройства)."""
+    m = re.search(r"(?m)^device_id:\s*(\S+)", text or "")
+    return m.group(1) if m else ""
+
+
+async def _acc_callback(q, d, context):
+    """Обработчик acc:* (этап 5.3). user_is_admin уже проверен во внешнем
+    callback(), но мутирующие операции дополнительно аудируются, а отзыв
+    защищён одноразовым токеном AccGuard (TTL 120 с, cooldown 60 с на цель).
+    Все SSH-вызовы — через asyncio.to_thread; в логах только тип исключения.
+    """
+    uid = q.from_user.id
+    op = d[len("acc:"):]
+    ops = _acc_ops()
+
+    async def deny_alert(reason):
+        await q.answer(access_center.deny_answer(reason), show_alert=True)
+
+    try:
+        if op in ("root", "refresh"):
+            if ops is None:
+                text, rows = access_center.not_configured_screen()
+            else:
+                res = await asyncio.to_thread(ops.status)
+                if res.get("ok"):
+                    text, rows = access_center.status_screen(res)
+                else:
+                    text, rows = access_center.error_screen(res.get("error"))
+            await _acc_edit(q, text, rows)
+            return
+        if ops is None:
+            text, rows = access_center.not_configured_screen()
+            await _acc_edit(q, text, rows)
+            return
+
+        if op == "list":
+            res = await asyncio.to_thread(ops.list_certs)
+            if res.get("ok"):
+                serials = access_center.parse_list_rows(res.get("text") or "")
+                text, rows = access_center.list_screen(res.get("text") or "",
+                                                       serials=serials)
+            else:
+                text, rows = access_center.error_screen(res.get("error"),
+                                                        back="list")
+            await _acc_edit(q, text, rows)
+            return
+
+        if op.startswith("show:"):
+            try:
+                serial = access_center.check_serial(op[5:])
+            except access_center.BadArgument:
+                await q.answer("Некорректный серийный номер.", show_alert=True)
+                return
+            res = await asyncio.to_thread(ops.show, serial)
+            if not res.get("ok"):
+                text, rows = access_center.error_screen(res.get("error"),
+                                                        back="list")
+                await _acc_edit(q, text, rows)
+                return
+            device = _acc_device_of(res.get("text"))
+            dtok = None
+            if device:
+                try:
+                    dtok = _ACC_PENDING.issue(
+                        access_center.check_device(device))
+                except access_center.BadArgument:
+                    dtok = None
+            text, rows = access_center.show_screen(serial, res.get("text") or "",
+                                                   dtok=dtok, device=device)
+            await _acc_edit(q, text, rows)
+            return
+
+        if op.startswith("verify:"):
+            try:
+                serial = access_center.check_serial(op[7:])
+            except access_center.BadArgument:
+                await q.answer("Некорректный серийный номер.", show_alert=True)
+                return
+            res = await asyncio.to_thread(ops.verify, serial)
+            if res.get("ok"):
+                verdict = access_center.parse_verify(res.get("text") or "")
+                text, rows = access_center.verify_screen(
+                    serial, res.get("text") or "", verdict=verdict)
+            else:
+                text, rows = access_center.error_screen(res.get("error"),
+                                                        back="list")
+            await _acc_edit(q, text, rows)
+            return
+
+        if op.startswith("revreq:"):
+            try:
+                serial = access_center.check_serial(op[7:])
+            except access_center.BadArgument:
+                await q.answer("Некорректный серийный номер.", show_alert=True)
+                return
+            device = ""
+            res = await asyncio.to_thread(ops.show, serial)
+            if res.get("ok"):
+                device = _acc_device_of(res.get("text"))
+            try:
+                token = _ACC_GUARD.request(uid, "serial:%s" % serial,
+                                           "cert.revoke")
+            except access_center.ActionDenied as e:
+                append_audit(uid, "acc_revoke", "deny",
+                             "serial=%s reason=%s" % (serial, e.reason))
+                await deny_alert(e.reason)
+                return
+            text, rows = access_center.confirm_screen(serial, device, token)
+            await _acc_edit(q, text, rows)
+            return
+
+        if op.startswith("revconf:"):
+            token = op[8:]
+            try:
+                spec = _ACC_GUARD.confirm(uid, token)
+            except access_center.ActionDenied as e:
+                append_audit(uid, "acc_revoke_confirm", "deny",
+                             "reason=%s" % e.reason)
+                await deny_alert(e.reason)
+                return
+            target = str(spec.get("target") or "")
+            if (spec.get("action") != "cert.revoke"
+                    or not target.startswith("serial:")):
+                append_audit(uid, "acc_revoke_confirm", "deny", "bad_spec")
+                await q.answer("Операция не подходит.", show_alert=True)
+                return
+            serial = target[len("serial:"):]
+            append_audit(uid, "acc_revoke", "executed", "serial=%s" % serial)
+            res = await asyncio.to_thread(ops.revoke, serial)
+            _ACC_GUARD.release(target, executed=bool(res.get("ok")))
+            text, rows = access_center.result_screen("serial", serial, res)
+            await _acc_edit(q, text, rows)
+            return
+
+        if op.startswith("devreq:"):
+            device = _ACC_PENDING.resolve(op[7:])
+            if not device:
+                await q.answer("Цель устарела — откройте экран сертификата заново.",
+                               show_alert=True)
+                return
+            try:
+                token = _ACC_GUARD.request(uid, "dev:%s" % device,
+                                           "cert.revoke_device")
+            except access_center.ActionDenied as e:
+                append_audit(uid, "acc_revoke_device", "deny",
+                             "device=%s reason=%s" % (device, e.reason))
+                await deny_alert(e.reason)
+                return
+            text, rows = access_center.confirm_device_screen(device, token)
+            await _acc_edit(q, text, rows)
+            return
+
+        if op.startswith("devconf:"):
+            token = op[8:]
+            try:
+                spec = _ACC_GUARD.confirm(uid, token)
+            except access_center.ActionDenied as e:
+                append_audit(uid, "acc_revoke_device_confirm", "deny",
+                             "reason=%s" % e.reason)
+                await deny_alert(e.reason)
+                return
+            target = str(spec.get("target") or "")
+            if (spec.get("action") != "cert.revoke_device"
+                    or not target.startswith("dev:")):
+                append_audit(uid, "acc_revoke_device_confirm", "deny",
+                             "bad_spec")
+                await q.answer("Операция не подходит.", show_alert=True)
+                return
+            device = target[len("dev:"):]
+            append_audit(uid, "acc_revoke_device", "executed",
+                         "device=%s" % device)
+            res = await asyncio.to_thread(ops.revoke_device, device)
+            _ACC_GUARD.release(target, executed=bool(res.get("ok")))
+            text, rows = access_center.result_screen("device", device, res)
+            await _acc_edit(q, text, rows)
+            return
+
+        await q.answer("Неизвестная операция.", show_alert=True)
+    except Exception as e:
+        print(f"[acc] callback error: {type(e).__name__}", flush=True)
+        try:
+            await q.answer("Временная ошибка — повторите.", show_alert=True)
+        except Exception:
+            pass
+
+
 async def services_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ Доступ запрещен.")
@@ -4113,6 +4384,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📁 Файлы": None,
         "🔐 Выйти из аккаунта": logout_handler,
         "🔐 Безопасность": security_handler,
+        "🔐 Доступ и сертификаты": acc_handler,
         "😴 Suspend": suspend_handler,
         "🔄 Перезагрузить": lambda u, c: u.message.reply_text("⚠️ Перезагрузить?", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да!", callback_data="reboot_yes"), InlineKeyboardButton("❌ Нет", callback_data="reboot_no")]])),
         "📖 Помощь": help_handler,
@@ -4445,6 +4717,12 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as exc:
             append_audit(q.from_user.id, "sec_center", "error", f"{d}: {exc}"[:200])
             await q.answer("Ошибка Security Center.", show_alert=True)
+        return
+
+    # Access Center (этап 5.3): повторная проверка прав уже выполнена выше
+    # (user_is_admin до q.answer()); мутирующие операции аудируются внутри.
+    if d.startswith("acc:"):
+        await _acc_callback(q, d, context)
         return
 
     # Файловый менеджер
@@ -6423,6 +6701,59 @@ async def _netc_alerts_tick(context: ContextTypes.DEFAULT_TYPE):
         print(f"[netc_alerts] error: {e}", flush=True)
 
 
+async def acc_events_job(context):
+    """Этап 5.3 §19-20: забор событий мониторинга VPS в durable outbox.
+
+    PULL-модель: бот забирает events --since <cursor> раз в 120 с.
+    Идемпотентность — детерминированный ключ на id события (повторный
+    забор не дублирует доставку). Cursor двигается по каждому обработанному
+    событию; нет получателей — события сохраняются (cursor стоит).
+    RECOVERED выводится из last_level состояния. Никогда не роняет бота.
+    """
+    ops = _acc_ops()
+    if ops is None:
+        return
+    _JOB_REGISTRY.record_run("acc_events")
+    try:
+        state = await asyncio.to_thread(access_center.load_state,
+                                        ACC_STATE_FILE)
+        res = await asyncio.to_thread(ops.events, state.get("cursor", 0))
+        if not res.get("ok"):
+            return
+        events = res.get("events") or []
+        if not events:
+            return
+        recipients = sorted(alert_recipients())
+        if not recipients:
+            return  # получателей нет — cursor не двигаем, события сохранятся
+        store = get_security_store()
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            text = access_center.event_text(ev, state)
+            if text:
+                key = security_store.make_idempotency_key(
+                    "acc", "ev:%s" % ev.get("id"))
+                await asyncio.to_thread(store.outbox_enqueue,
+                                        incident="acc_event",
+                                        payload={"text": text},
+                                        idempotency_key=key,
+                                        recipients=recipients)
+            lvl = str(ev.get("level") or "").upper()
+            if lvl in ("OK", "WARN", "CRIT"):
+                state["last_level"] = lvl
+            try:
+                state["cursor"] = max(int(state.get("cursor") or 0),
+                                      int(ev.get("id") or 0))
+            except (TypeError, ValueError):
+                pass
+        await asyncio.to_thread(access_center.save_state, ACC_STATE_FILE, state)
+        await outbox_dispatch_once(context)
+    except Exception as e:
+        _JOB_REGISTRY.record_run("acc_events", error=type(e).__name__)
+        print(f"[acc_events] error: {type(e).__name__}", flush=True)
+
+
 async def post_init(application):
     await application.bot.set_my_commands([
         ("start", "Запустить бота"),
@@ -6534,6 +6865,8 @@ if __name__ == "__main__":
     app.job_queue.run_repeating(metrics_collect_job, interval=300, first=60)
     app.job_queue.run_repeating(netc_alerts_job, interval=300, first=150)
     app.job_queue.run_repeating(outbox_dispatch_job, interval=30, first=20)
+    # Этап 5.3: забор событий мониторинга VPS (PULL, idempotent по id события).
+    app.job_queue.run_repeating(acc_events_job, interval=120, first=90)
     app.job_queue.run_repeating(
         poll_watchdog, interval=POLL_WATCH_INTERVAL, first=45
     )
