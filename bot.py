@@ -223,7 +223,9 @@ async def global_error_handler(update, context):
     структурированный лог с троттлингом. Просроченные callback-запросы
     (BadRequest «Query is too old») ожидаемы при деградации транспорта и
     логируются не чаще раза в 5 минут; Conflict виден, но не спа-молит."""
-    exc = context.error
+    exc = getattr(context, "error", None)
+    if exc is None:
+        return
     name = type(exc).__name__
     if name == "BadRequest":
         msg = str(exc)
@@ -7021,7 +7023,8 @@ if __name__ == "__main__":
 
     # Глобальный обработчик ошибок (этап 5): вместо traceback-шквала от PTB —
     # структурированный лог с троттлингом (см. global_error_handler).
-    app.errors.add_handler(global_error_handler)
+    # API PTB 22.x: Application.add_error_handler (не app.errors).
+    app.add_error_handler(global_error_handler)
     write_heartbeat(True, "startup")
     start_heartbeat_watchdog()
 

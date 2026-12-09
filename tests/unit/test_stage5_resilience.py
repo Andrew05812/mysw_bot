@@ -307,6 +307,12 @@ def test_global_error_handler_classifies_and_throttles(capsys):
     bot._RATE_LIMITED_LOG_TS.clear()
 
 
+def test_global_error_handler_ignores_missing_error(capsys):
+    """context.error отсутствует — обработчик молча выходит, без лога."""
+    run(bot.global_error_handler(None, _ErrCtx(None)))
+    assert capsys.readouterr().out == ""
+
+
 # ---- outbox: параллельная доставка ---------------------------------------------
 
 def test_outbox_delivers_recipients_in_parallel(monkeypatch):
