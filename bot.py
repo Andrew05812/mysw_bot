@@ -161,6 +161,95 @@ def _rate_ok(user_id):
         return True
 
 
+# --- Устойчивость ответов на callback и троттлинг логов (этап 5) --------------
+# При деградированном транспорте Telegram answerCallbackQuery может идти дольше
+# 10-секундного TTL запроса; тогда Telegram отвечает BadRequest «Query is too
+# old», и раньше это убивало ВЕСЬ callback-обработчик (кнопки не работали,
+# логи захлёбывались traceback'ами). Теперь ответ отправляется задачей, ждём
+# не дольше _ANSWER_GRACE секунд и в любом случае продолжаем обработку:
+# основной ответ пользователь получает через edit_message_text (у правки нет TTL).
+
+_ANSWER_TASKS = set()
+_ANSWER_GRACE = 2.0
+_ANSWER_MAX_PENDING = 16
+_RATE_LIMITED_LOG_TS = {}
+
+
+def _rate_limited_log(key, message, interval=60.0):
+    """Печатает сообщение не чаще одного раза в `interval` на ключ (антифлуд)."""
+    now = time.monotonic()
+    if now - _RATE_LIMITED_LOG_TS.get(key, 0.0) < interval:
+        return
+    _RATE_LIMITED_LOG_TS[key] = now
+    print(message, flush=True)
+
+
+def _answer_task_done(task):
+    _ANSWER_TASKS.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is None:
+        return
+    _rate_limited_log(
+        "answer_failed",
+        "[callback] answer failed: %s (основной ответ уходит через edit)"
+        % type(exc).__name__,
+        interval=300.0,
+    )
+
+
+async def _safe_answer(q, *args, timeout=_ANSWER_GRACE, **kwargs):
+    """q.answer(), который не блокирует и не роняет обработчик.
+
+    При здоровом транспорте возвращается сразу после отправки ответа; при
+    деградации перестаёт ждать через `timeout` секунд, а задача завершается
+    или падает в фоне (ошибки логируются с троттлингом; не более
+    _ANSWER_MAX_PENDING одновременных задач).
+    """
+    if len(_ANSWER_TASKS) >= _ANSWER_MAX_PENDING:
+        return
+    try:
+        task = asyncio.ensure_future(q.answer(*args, **kwargs))
+    except Exception:
+        return
+    _ANSWER_TASKS.add(task)
+    task.add_done_callback(_answer_task_done)
+    await asyncio.wait({task}, timeout=timeout)
+
+
+async def global_error_handler(update, context):
+    """Глобальный обработчик ошибок PTB (этап 5): вместо traceback-шквала —
+    структурированный лог с троттлингом. Просроченные callback-запросы
+    (BadRequest «Query is too old») ожидаемы при деградации транспорта и
+    логируются не чаще раза в 5 минут; Conflict виден, но не спа-молит."""
+    exc = context.error
+    name = type(exc).__name__
+    if name == "BadRequest":
+        msg = str(exc)
+        if "Query is too old" in msg or "query id is invalid" in msg:
+            _rate_limited_log(
+                "err_stale_query",
+                "[errors] просроченный callback-запрос: %s" % msg[:120],
+                interval=300.0,
+            )
+            return
+        _rate_limited_log("err_bad_request",
+                          "[errors] BadRequest: %s" % msg[:160], interval=60.0)
+        return
+    if name == "Conflict":
+        _rate_limited_log(
+            "err_conflict",
+            "[errors] Conflict: второй consumer getUpdates с тем же токеном",
+            interval=300.0,
+        )
+        return
+    _rate_limited_log("err_other",
+                      "[errors] необработанное исключение %s: %s"
+                      % (name, str(exc)[:160]),
+                      interval=60.0)
+
+
 def user_is_admin(user_id):
     """Admin access = a successful password check with a live durable session.
 
@@ -244,9 +333,13 @@ async def outbox_dispatch_once(context, limit=5):
             deliveries = await asyncio.to_thread(store.outbox_deliveries, ev["id"])
         except Exception:
             continue
-        for d in deliveries:
-            if d.get("state") in ("SENT", "DEAD_LETTER", "FAILED"):
-                continue
+        pending = [d for d in deliveries
+                   if d.get("state") not in ("SENT", "DEAD_LETTER", "FAILED")]
+        if not pending:
+            continue
+
+        async def _deliver(d):
+            """Одна доставка: send + запись результата. Никогда не бросает."""
             uid = d["user_id"]
             ok, err, cat, retry_after = False, "", security_store.CAT_UNKNOWN, None
             if uid not in active:
@@ -265,7 +358,26 @@ async def outbox_dispatch_once(context, limit=5):
                 await asyncio.to_thread(store.outbox_record_delivery,
                                         ev["id"], d["id"], ok, err, cat, retry_after)
             except Exception:
+                return False, ""
+            return ok, err
+
+        # Параллельно в пределах события: при деградированном транспорте
+        # (десятки секунд на вызов) последовательная отправка раздувала батч
+        # и вызывала наложения job-проходов. Семафор ограничивает одновременные
+        # отправки этого прохода.
+        sem = asyncio.Semaphore(8)
+
+        async def _deliver_gated(d):
+            async with sem:
+                return await _deliver(d)
+
+        results = await asyncio.gather(*[_deliver_gated(d) for d in pending],
+                                       return_exceptions=True)
+        for r in results:
+            if isinstance(r, BaseException):
+                failed += 1
                 continue
+            ok, err = r
             if ok:
                 sent += 1
             else:
@@ -3412,8 +3524,18 @@ async def security_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---- Access Center handlers (этап 5.3) --------------------------------------
 
+ACC_PLACEHOLDER_AFTER = 2.0  # секунды; плейсхолдер только при медленном статусе
+
+
 async def acc_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Открывает главный экран центра доступа (статус с реального VPS)."""
+    """Открывает главный экран центра доступа (статус с реального VPS).
+
+    Статус считается ПЕРВЫМ (SSH до VPS занимает ~1 с), затем уходит ОДИН
+    round-trip к Telegram — раньше схема «плейсхолдер -> статус -> правка»
+    делала два дорогих вызова и на медленном транспорте удваивала задержку.
+    Плейсхолдер «⏳ Проверяю...» отправляется только если расчёт статуса
+    затянулся дольше ACC_PLACEHOLDER_AFTER секунд (медленный/недоступный VPS).
+    """
     if not user_is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ Доступ запрещен.")
         return
@@ -3422,14 +3544,27 @@ async def acc_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text, rows = access_center.not_configured_screen()
         await update.message.reply_text(**_sec_text(text, _sec_kb(rows)))
         return
-    msg = await update.message.reply_text("⏳ Проверяю центр доступа...")
-    res = await asyncio.to_thread(ops.status)
+    task = asyncio.ensure_future(asyncio.to_thread(ops.status))
+    _done, _pending = await asyncio.wait({task}, timeout=ACC_PLACEHOLDER_AFTER)
+    msg = None
+    if not _done:
+        try:
+            msg = await update.message.reply_text("⏳ Проверяю центр доступа...")
+        except Exception:
+            msg = None
+    try:
+        res = await task
+    except Exception:
+        res = {"ok": False, "error": "transport:exception"}
     if res.get("ok"):
         text, rows = access_center.status_screen(res)
     else:
         text, rows = access_center.error_screen(res.get("error"))
     try:
-        await msg.edit_text(**_sec_text(text, _sec_kb(rows)))
+        if msg is not None:
+            await msg.edit_text(**_sec_text(text, _sec_kb(rows)))
+        else:
+            await update.message.reply_text(**_sec_text(text, _sec_kb(rows)))
     except Exception:
         await update.message.reply_text(**_sec_text(text, _sec_kb(rows)))
 
@@ -3486,7 +3621,7 @@ async def _acc_callback(q, d, context):
     ops = _acc_ops()
 
     async def deny_alert(reason):
-        await q.answer(access_center.deny_answer(reason), show_alert=True)
+        await _safe_answer(q, access_center.deny_answer(reason), show_alert=True)
 
     try:
         if op in ("root", "refresh"):
@@ -3521,7 +3656,7 @@ async def _acc_callback(q, d, context):
             try:
                 serial = access_center.check_serial(op[5:])
             except access_center.BadArgument:
-                await q.answer("Некорректный серийный номер.", show_alert=True)
+                await _safe_answer(q, "Некорректный серийный номер.", show_alert=True)
                 return
             res = await asyncio.to_thread(ops.show, serial)
             if not res.get("ok"):
@@ -3546,7 +3681,7 @@ async def _acc_callback(q, d, context):
             try:
                 serial = access_center.check_serial(op[7:])
             except access_center.BadArgument:
-                await q.answer("Некорректный серийный номер.", show_alert=True)
+                await _safe_answer(q, "Некорректный серийный номер.", show_alert=True)
                 return
             res = await asyncio.to_thread(ops.verify, serial)
             if res.get("ok"):
@@ -3563,7 +3698,7 @@ async def _acc_callback(q, d, context):
             try:
                 serial = access_center.check_serial(op[7:])
             except access_center.BadArgument:
-                await q.answer("Некорректный серийный номер.", show_alert=True)
+                await _safe_answer(q, "Некорректный серийный номер.", show_alert=True)
                 return
             device = ""
             res = await asyncio.to_thread(ops.show, serial)
@@ -3594,7 +3729,7 @@ async def _acc_callback(q, d, context):
             if (spec.get("action") != "cert.revoke"
                     or not target.startswith("serial:")):
                 append_audit(uid, "acc_revoke_confirm", "deny", "bad_spec")
-                await q.answer("Операция не подходит.", show_alert=True)
+                await _safe_answer(q, "Операция не подходит.", show_alert=True)
                 return
             serial = target[len("serial:"):]
             append_audit(uid, "acc_revoke", "executed", "serial=%s" % serial)
@@ -3607,8 +3742,8 @@ async def _acc_callback(q, d, context):
         if op.startswith("devreq:"):
             device = _ACC_PENDING.resolve(op[7:])
             if not device:
-                await q.answer("Цель устарела — откройте экран сертификата заново.",
-                               show_alert=True)
+                await _safe_answer(q, "Цель устарела — откройте экран сертификата заново.",
+                                   show_alert=True)
                 return
             try:
                 token = _ACC_GUARD.request(uid, "dev:%s" % device,
@@ -3636,7 +3771,7 @@ async def _acc_callback(q, d, context):
                     or not target.startswith("dev:")):
                 append_audit(uid, "acc_revoke_device_confirm", "deny",
                              "bad_spec")
-                await q.answer("Операция не подходит.", show_alert=True)
+                await _safe_answer(q, "Операция не подходит.", show_alert=True)
                 return
             device = target[len("dev:"):]
             append_audit(uid, "acc_revoke_device", "executed",
@@ -3647,13 +3782,10 @@ async def _acc_callback(q, d, context):
             await _acc_edit(q, text, rows)
             return
 
-        await q.answer("Неизвестная операция.", show_alert=True)
+        await _safe_answer(q, "Неизвестная операция.", show_alert=True)
     except Exception as e:
         print(f"[acc] callback error: {type(e).__name__}", flush=True)
-        try:
-            await q.answer("Временная ошибка — повторите.", show_alert=True)
-        except Exception:
-            pass
+        await _safe_answer(q, "Временная ошибка — повторите.", show_alert=True)
 
 
 async def services_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4511,9 +4643,11 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d = q.data
     chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
     if not user_is_admin(q.from_user.id):
-        await q.answer("Нет доступа.", show_alert=True)
+        await _safe_answer(q, "Нет доступа.", show_alert=True)
         return
-    await q.answer()
+    # _safe_answer: при деградированном транспорте ответ может не уложиться в
+    # TTL запроса — это больше не убивает обработчик, экран уходит через edit().
+    await _safe_answer(q)
 
     async def edit(text, kb=None):
         text = fit_message(text)
@@ -6167,6 +6301,7 @@ def write_heartbeat(healthy: bool, note: str = "") -> None:
             "failures": _poll_state.get("failures", 0),
             "last_success": _poll_state.get("last_success"),
             "last_error": _poll_state.get("last_error"),
+            "last_rtt_ms": _poll_state.get("last_rtt_ms"),
         }
         tmp_path = HEARTBEAT_FILE + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as fh:
@@ -6239,9 +6374,21 @@ async def poll_watchdog(context: ContextTypes.DEFAULT_TYPE) -> None:
     # proxy path as getUpdates and is the cheapest real probe.
     reachable = False
     if task_healthy:
+        # Замер RTT того же пути, которым ходят все вызовы Bot API (проверка
+        # через прокси). Попадает в heartbeat-файл; при деградации (>5 с) —
+        # редкий лог, чтобы видно было, что задержки внешние, а не в боте.
+        t0 = time.monotonic()
         try:
             await app.bot.get_me()
+            rtt_ms = int((time.monotonic() - t0) * 1000)
+            _poll_state["last_rtt_ms"] = rtt_ms
             reachable = True
+            if rtt_ms > 5000:
+                _rate_limited_log(
+                    "tg_slow_rtt",
+                    "[poll] Telegram API RTT деградирован: %d мс (путь через прокси)" % rtt_ms,
+                    interval=300.0,
+                )
         except Exception as exc:
             _poll_state["last_error"] = str(exc)[:200]
     healthy = task_healthy and reachable
@@ -6871,6 +7018,10 @@ if __name__ == "__main__":
         poll_watchdog, interval=POLL_WATCH_INTERVAL, first=45
     )
     app.job_queue.run_repeating(bot_health_job, interval=30, first=25)
+
+    # Глобальный обработчик ошибок (этап 5): вместо traceback-шквала от PTB —
+    # структурированный лог с троттлингом (см. global_error_handler).
+    app.errors.add_handler(global_error_handler)
     write_heartbeat(True, "startup")
     start_heartbeat_watchdog()
 
