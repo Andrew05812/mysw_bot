@@ -6,7 +6,9 @@
   новые тревоги; выход между постановкой в очередь и доставкой даёт
   permanent dead-letter с категорией CAT_AUTH (без шторма повторов);
   ручной re-queue из DLQ не воскрешает доставку неавторизованному;
-  повторный вход восстанавливает уведомления согласно настройкам.
+  повторный вход восстанавливает уведомления согласно настройкам;
+  несколько устройств одного аккаунта (§3.2 сценарий 12) — сессии
+  сосуществуют независимо, отзыв одной не гасит остальные, выход гасит все.
 - §3.3: личный переключатель политики в Центре безопасности (состояние
   видно на экране и в подписи кнопки); сессия с включённой политикой
   переживает перезапуск хранилища и живёт дольше стандартного максимума.
@@ -199,6 +201,39 @@ def test_relogin_restores_notifications(monkeypatch):
     assert sorted(b.sent) == [1, 2]
 
 
+def test_multi_device_sessions_coexist():
+    """Несколько устройств одного аккаунта (§3.2, сценарий 12): сессии
+    сосуществуют независимо; отзыв одной не лишает доступа к остальным;
+    выход из системы гасит все; повторный вход восстанавливает авторизацию
+    и право на уведомления согласно настройкам."""
+    store = _store()
+    now = time.time()
+    sid_a = store.create_session(1, now)
+    sid_b = store.create_session(1, now + 3600)  # второе устройство через час
+
+    act = store.list_sessions(1, active_only=True, now=now + 7200)
+    assert {s["id"] for s in act} == {sid_a, sid_b}
+
+    # Активна последняя сессия; отзыв её не лишает доступа к первой.
+    got = store.get_active_session(1, now + 7200)
+    assert got and got["id"] == sid_b
+    assert store.revoke_session(sid_b, actor_id=1) is True
+    got = store.get_active_session(1, now + 7200)
+    assert got and got["id"] == sid_a
+    assert store.user_is_authenticated(1, now + 7200) is True
+
+    # Выход из системы гасит все сессии аккаунта; уведомления прекращаются.
+    store.revoke_all_sessions(1, actor_id=1)
+    assert store.get_active_session(1, now + 7200) is None
+    assert store.user_is_authenticated(1, now + 7200) is False
+    assert store.notify_recipients(now + 7200) == []
+
+    # Повторный вход восстанавливает авторизацию и получателя уведомлений.
+    store.create_session(1, now + 7300)
+    assert store.user_is_authenticated(1, now + 7300) is True
+    assert store.notify_recipients(now + 7300) == [1]
+
+
 # ---- §3.3: «Всегда оставаться в системе» -------------------------------------
 
 def test_mypersist_callback_toggles_state(monkeypatch):
@@ -211,6 +246,8 @@ def test_mypersist_callback_toggles_state(monkeypatch):
     assert store.get_auth_policy(1) is True
     assert any(t and "Всегда оставаться в системе" in t
                for t, _ in q.answers)
+    # ФА-4 (§3.2): честная формулировка — скользящий срок назван в alert.
+    assert any(t and "30 дней" in t for t, _ in q.answers)
     assert q.edits  # экран перерисован с обновлённым состоянием
 
     upd2 = StubUpdate(1, callback_data="sec:mypersist")
@@ -236,6 +273,7 @@ def test_root_screen_shows_policy_state():
     store.set_auth_policy(1, True, actor_id=1)
     text, rows = security_ui.root(store, 1)
     assert "🔓 ВКЛ" in text
+    assert "30 дней" in text  # ФА-4: скользящий срок назван в формулировке
     labels = [label for row in rows for (label, cb) in row
               if cb == "sec:mypersist"]
     assert labels and "ВКЛ 🔓" in labels[0]
