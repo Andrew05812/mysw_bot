@@ -4,6 +4,11 @@ import asyncio
 SSH_KEY_PATH = os.environ.get(
     "SSH_KEY_PATH", "/run/secrets/mybot_ssh_key"
 )
+# ФА-3 (2026-12-10): закреплённые host keys (в образе копируется Dockerfile).
+# Путь переопределяется через SSH_KNOWN_HOSTS (нужно для тестов unknown/changed key).
+SSH_KNOWN_HOSTS = os.environ.get(
+    "SSH_KNOWN_HOSTS", "/app/ssh_known_hosts"
+)
 import json
 import hashlib
 import re
@@ -54,9 +59,11 @@ def host_run(command, timeout=10):
                 "-i",
                 SSH_KEY_PATH,
                 "-o",
-                "StrictHostKeyChecking=no",
+                "BatchMode=yes",
                 "-o",
-                "UserKnownHostsFile=/dev/null",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "UserKnownHostsFile=" + SSH_KNOWN_HOSTS,
                 "-o",
                 "LogLevel=ERROR",
                 "-p",

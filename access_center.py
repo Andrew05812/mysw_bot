@@ -28,6 +28,11 @@ import subprocess
 import threading
 import time
 
+# ФА-3 (2026-12-10): закреплённый known_hosts вместо /dev/null + StrictHostKeyChecking=no.
+# В образе — /app/ssh_known_hosts (COPY в Dockerfile); env SSH_KNOWN_HOSTS переопределяет
+# путь (используется тестами unknown/changed host key).
+KNOWN_HOSTS_PATH = os.environ.get("SSH_KNOWN_HOSTS", "/app/ssh_known_hosts")
+
 # ---- валидация аргументов (зеркало whitelist на VPS) -----------------------
 
 SERIAL_RE = re.compile(r"^[0-9]{1,12}$")
@@ -83,8 +88,8 @@ class VpsOps:
             "-i", self.key_path,
             "-o", "BatchMode=yes",
             "-o", "IdentitiesOnly=yes",
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", "UserKnownHostsFile=%s" % KNOWN_HOSTS_PATH,
             "-o", "ConnectTimeout=8",
             "%s@%s" % (self.user, self.host),
             remote_cmd,

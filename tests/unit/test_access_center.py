@@ -73,8 +73,11 @@ class TestVpsOps:
         opts = [argv[j + 1] for j in range(len(argv)) if argv[j] == "-o"]
         assert "BatchMode=yes" in opts
         assert "IdentitiesOnly=yes" in opts
-        assert "StrictHostKeyChecking=no" in opts
-        assert "UserKnownHostsFile=/dev/null" in opts
+        # ФА-3: host key проверяется закреплённому файлу; =no и /dev/null запрещены
+        assert "StrictHostKeyChecking=yes" in opts
+        assert "StrictHostKeyChecking=no" not in opts
+        assert "UserKnownHostsFile=/dev/null" not in opts
+        assert "UserKnownHostsFile=" + ac.KNOWN_HOSTS_PATH in opts
         assert argv[-2] == "adelf@vps.example"
         assert argv[-1] == "swbot-ops status"
         assert kwargs["timeout"] == 25

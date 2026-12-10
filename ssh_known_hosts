@@ -1,0 +1,29 @@
+# ssh_known_hosts — закреплённые host keys для bot.py host_run (GMKtec через
+# docker-мост 172.17.0.1:2222) и access_center.VpsOps (VPS через tailnet).
+# ФА-3 (2026-12-10), финальное ТЗ §3.5: вместо StrictHostKeyChecking=no.
+#
+# Провенанс (доверенный канал): pub-ключи прочитаны с живых серверов через уже
+# установленные доверенные SSH-сессии и побайтово сверены с записями в
+# доверенном known_hosts Windows:
+#   GMKtec: ssh-keyscan-эквивалент из trusted-сессии; ed25519 = запись
+#           [100.116.158.118]:2222 в known_hosts Windows (совпадение побайтово).
+#   VPS:   .pub из сессии adelf@100.116.216.113 (Tailscale); все три типа =
+#           записи 84.54.56.81 / 100.116.216.113 в known_hosts Windows.
+# Отпечатки GMKtec:
+#   ed25519 SHA256:p7/i6zljJbpoN4vcq3VuK/+t95tEqqYwsKq3ORyX2OQ
+#   rsa     SHA256:GtGcNFLnrTZr1iiGxJIrJarwnETqx8UmtKoaZM8o3Pg
+#   ecdsa   SHA256:N5XOgQtrMr0+l8nqO3tFbSgfOmUAtrAwV5JhLj255Tk
+#
+# ПРИ СНЕХОДСТВЕ HOST KEY (переустановка sshd и т.п.) ssl-соединения fall'нут
+# с "Host key verification failed" — это ОЖИДАЕМО. Обновляйте файл вручную,
+# только перечитав pub-ключ с сервера через доверенный канал. Никогда не
+# возвращайте StrictHostKeyChecking=no / UserKnownHostsFile=/dev/null.
+[172.17.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJTxWFx9a5uiSRUEgM7jXSprtgP3fhBcvURB3Z/tm+qO
+[172.17.0.1]:2222 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDU1GYL9EtMfhVSayP/3cFp8uz561ZliOSfSFFcafctjnJ38XiZrY9HAm8sKY2enVWZJV+YrLCFl3wkeV9vt6YBRocfV3Da4/6/CxqUtpZt08+VNc907ov+q0oQXuIFOMiMs0kYlUSGUx9d7VgnXtu5++ioOms+IB77XC0fNUPU6+V1Uy87gsxxfPv8+kqES/wuyZsrMczar0lHikA68pD9D/VsXR0f6UUxUuZL6hSIqCw6LnKIBpgQspOZ4GfvqOUmYUAY4xZ/+fnHqAjSqfG8k0Yr2RAx/lkQhuJMHOEofqQys5+C75/49Y3x5qysjeUqg2zEa97c944chKjq5jIhecuKQ31ny+pl+NydFnaC2y/0IcQfv/gbP+31mPtq+MEcM1PBPKIsPjNWs+p0XCyOqBBAc2Ioma7F5k4gZaweBIqKTnqxm/a4gx7BSsrkd8ejkZuoMOs5HxWWUdj8MXJpQso8FEGRkNPhn6IvrmxSHPMJvLTS1O1eTxfPB15OJfc=
+[172.17.0.1]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFZQ+I89XXKbA6y1XZr0dwbf+ILECeIjMcRcaJhPd9I3rHB+cULIczP0ImKg3t6XWwSgnXrHgthN7nICM037oJQ=
+100.116.216.113 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPudNfUXT0pVyj2Ebk3fEZP3i0hsPxpxDYB9VttzPoxF
+100.116.216.113 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC4Io5cHUTw9xUnGKCKDWHUXmrQSVTiWzWxRyCXYLlO4n1lCZS/KpKHdqSdtQujunk1vWfdql4eRPSNqoG4KsgReO2oBVKu1t36sMq5HIW6CV+FYuDpaegK6NJocXydUm8ZjHt9K11ROFgELJ4bH45tcORXoThSmJ3FGqwtTbuoE9AT5s8hsjtah9msKG72nwtArND3RSAU+qQuyanKa7GQ9gkI9M+0kRRicAKZY31qbZB1BDfqgzhtvtg6Ovf/0UrBd36u3fvUN2Hui/aUBrwui4XRjHGZ/Sjo6RVfZr4GPwQ2dy+k0aALxhMNDjjnVYwM7ozA7FE9l1KLnJOb9YtEy6d5PdLcHBAxPJ7lKt5JcEndASB/9qtPJ2Q5ClJaxlRFGxpATfX22kHwrf55D877KCQQXwTsCJjKlGfJdI2VkBOMcvk4nVvmY/wvKevLnhj5LKLl7o0cdfNnvawDp37ZzGyQoREnksp1/AaTeFhUohc9SeyB6Wi/jhzh19n7x1s=
+100.116.216.113 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBBAUNIhlrPYCn02fMFzlXLeQvAnMTyLGRcxGk061HUhCw0rAdV+kxjLWCfj5yo6jw6uGjY6TnA2JHk9SVO8FvsM=
+84.54.56.81 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPudNfUXT0pVyj2Ebk3fEZP3i0hsPxpxDYB9VttzPoxF
+84.54.56.81 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC4Io5cHUTw9xUnGKCKDWHUXmrQSVTiWzWxRyCXYLlO4n1lCZS/KpKHdqSdtQujunk1vWfdql4eRPSNqoG4KsgReO2oBVKu1t36sMq5HIW6CV+FYuDpaegK6NJocXydUm8ZjHt9K11ROFgELJ4bH45tcORXoThSmJ3FGqwtTbuoE9AT5s8hsjtah9msKG72nwtArND3RSAU+qQuyanKa7GQ9gkI9M+0kRRicAKZY31qbZB1BDfqgzhtvtg6Ovf/0UrBd36u3fvUN2Hui/aUBrwui4XRjHGZ/Sjo6RVfZr4GPwQ2dy+k0aALxhMNDjjnVYwM7ozA7FE9l1KLnJOb9YtEy6d5PdLcHBAxPJ7lKt5JcEndASB/9qtPJ2Q5ClJaxlRFGxpATfX22kHwrf55D877KCQQXwTsCJjKlGfJdI2VkBOMcvk4nVvmY/wvKevLnhj5LKLl7o0cdfNnvawDp37ZzGyQoREnksp1/AaTeFhUohc9SeyB6Wi/jhzh19n7x1s=
+84.54.56.81 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBBAUNIhlrPYCn02fMFzlXLeQvAnMTyLGRcxGk061HUhCw0rAdV+kxjLWCfj5yo6jw6uGjY6TnA2JHk9SVO8FvsM=
