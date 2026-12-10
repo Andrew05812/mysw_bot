@@ -69,11 +69,19 @@ BACKOFF_CAP_SECONDS = 3600.0
 # A delivery stuck in SENDING longer than this is reclaimed (crash recovery).
 SENDING_STALE_SECONDS = 300.0
 
+# §3.3 (ФТЗ) «Всегда оставаться в системе»: скользящая граница срока жизни
+# сессии пользователя с включённой политикой. Любая активность продлевает
+# сессию; 30 дней полного простоя — принудительный повторный ввод пароля.
+# Это НЕ бессрочная сессия: отзыв сессий, смена пароля и блокировка аккаунта
+# остаются финальными и для политики (отозванная сессия не оживляется).
+PERSISTENT_SESSION_MAX_AGE = 30 * 86400
+
 # Error categories for outbox deliveries.
 CAT_RATE_LIMIT = "rate_limit"
 CAT_NETWORK = "network"
 CAT_CHAT = "chat"          # permanent: chat not found / user blocked the bot
 CAT_UNKNOWN = "unknown"
+CAT_AUTH = "auth"          # permanent: recipient logged out / session revoked (ФТЗ §3.2)
 
 # Outbox states.
 OUTBOX_PENDING = "PENDING"
@@ -127,6 +135,11 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     revoked_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
+CREATE TABLE IF NOT EXISTS auth_policies (
+    user_id INTEGER PRIMARY KEY,
+    persistent INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS authorized_accounts (
     user_id INTEGER PRIMARY KEY,
     username TEXT,
@@ -539,12 +552,21 @@ class SecurityStore:
         s = self.get_settings()
         sid = secrets.token_hex(16)
         with self._txn() as conn:
+            # §3.3 (ФТЗ) «Всегда оставаться в системе»: при включённой политике
+            # новая сессия получает скользящий срок жизни
+            # (PERSISTENT_SESSION_MAX_AGE) вместо стандартных idle/макс-границ.
+            # Политика НЕ оживляет отозванные сессии — она действует только на
+            # НОВЫЕ сессии, созданные после явного ввода пароля.
+            persistent = bool(conn.execute(
+                "SELECT 1 FROM auth_policies WHERE user_id=? AND persistent=1",
+                (user_id,)).fetchone())
+            max_age = PERSISTENT_SESSION_MAX_AGE if persistent else s["session_max_age"]
+            idle = PERSISTENT_SESSION_MAX_AGE if persistent else s["session_idle_timeout"]
             conn.execute(
                 "INSERT INTO auth_sessions "
                 "(id, user_id, created_at, last_seen, expires_at, idle_timeout, revoked) "
                 "VALUES (?, ?, ?, ?, ?, ?, 0)",
-                (sid, user_id, now, now, now + s["session_max_age"],
-                 s["session_idle_timeout"]))
+                (sid, user_id, now, now, now + max_age, idle))
             # A live session implies an authorized account (§7: notify
             # recipients come from authorized_accounts). Idempotent: the
             # successful login path (log_attempt) may have registered it too.
@@ -569,7 +591,22 @@ class SecurityStore:
                 if row is None:
                     return None
                 sess = self._row_to_dict(row)
-                if now > sess["expires_at"] or now - sess["last_seen"] > sess["idle_timeout"]:
+                if now > sess["expires_at"]:
+                    return None  # жёсткий срок финален, даже с политикой (§3.3)
+                persistent = bool(conn.execute(
+                    "SELECT 1 FROM auth_policies WHERE user_id=? AND persistent=1",
+                    (user_id,)).fetchone())
+                if persistent:
+                    # §3.3 (ФТЗ): постоянная авторизация — любая активность
+                    # продлевает сессию, idle-истечение не применяется.
+                    # revoked=1 и жёсткий срок политикой НЕ обходятся.
+                    sess["expires_at"] = now + PERSISTENT_SESSION_MAX_AGE
+                    sess["idle_timeout"] = PERSISTENT_SESSION_MAX_AGE
+                    conn.execute(
+                        "UPDATE auth_sessions SET last_seen=?, expires_at=? WHERE id=?",
+                        (now, sess["expires_at"], sess["id"]))
+                    return sess
+                if now - sess["last_seen"] > sess["idle_timeout"]:
                     return None
                 conn.execute(
                     "UPDATE auth_sessions SET last_seen=? WHERE id=?", (now, sess["id"]))
@@ -679,6 +716,37 @@ class SecurityStore:
         except sqlite3.DatabaseError:
             return False
 
+    def get_auth_policy(self, user_id: int) -> bool:
+        """§3.3 (ФТЗ): включена ли политика «Всегда оставаться в системе»."""
+        try:
+            with self._txn() as conn:
+                row = conn.execute(
+                    "SELECT persistent FROM auth_policies WHERE user_id=?",
+                    (user_id,)).fetchone()
+            return bool(row and row[0])
+        except sqlite3.DatabaseError:
+            return False
+
+    def set_auth_policy(self, user_id: int, persistent: bool,
+                        actor_id: int | None = None) -> bool:
+        """§3.3 (ФТЗ): личный переключатель «Всегда оставаться в системе».
+        Хранится в том же SQLite-файле — переживает рестарты и деплои
+        (постоянный том данных). Аудируется. Политика действует только на срок
+        НОВЫХ сессий: не даёт доступа без живой сессии, не оживляет отозванные
+        сессии, не заменяет пароль, блокировку и отзыв сессий."""
+        try:
+            with self._txn() as conn:
+                conn.execute(
+                    "INSERT INTO auth_policies (user_id, persistent, updated_at) "
+                    "VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                    "persistent=excluded.persistent, updated_at=excluded.updated_at",
+                    (user_id, int(bool(persistent)), time.time()))
+            self.audit("auth_policy", "ok", user_id=actor_id,
+                       detail=f"target={user_id} persistent={int(bool(persistent))}")
+            return True
+        except sqlite3.DatabaseError:
+            return False
+
     def set_account_blocked(self, user_id: int, blocked: bool,
                             actor_id: int | None = None) -> bool:
         """Account-level block by an authenticated admin. Distinct from
@@ -699,16 +767,31 @@ class SecurityStore:
         except sqlite3.DatabaseError:
             return False
 
-    def notify_recipients(self) -> list[int]:
-        """Authorized, non-blocked accounts with notifications enabled
-        (default ON after first authorization). §7: never ADMIN_IDS fallback,
+    def notify_recipients(self, now: float | None = None) -> list[int]:
+        """Незаблокированные аккаунты с включёнными уведомлениями (по умолчанию
+        ВКЛ после первой авторизации), имеющие действующую авторизацию.
+
+        §3.2 (ФТЗ): выборка получателей — по действующей авторизации, а не по
+        истории входов. Аккаунт, который вышел из системы (сессии отозваны),
+        с жёстко истёкшим или истёкшим по простою сессии, не получает ни новых
+        уведомлений, ни поставленных в очередь — диспетчер перепроверяет этот
+        список на каждом проходе. Повторный вход восстанавливает уведомления
+        согласно настройкам пользователя. Постоянная политика (§3.3) НЕ
+        оживляет вышедший аккаунт: она лишь продлевает срок НОВЫХ сессий,
+        созданных после явного ввода пароля. §7: never ADMIN_IDS fallback,
         never unauthorized IDs."""
+        now = now if now is not None else time.time()
         try:
             with self._txn() as conn:
                 rows = conn.execute(
                     "SELECT a.user_id FROM authorized_accounts a "
                     "LEFT JOIN notification_preferences p ON p.user_id=a.user_id "
-                    "WHERE a.blocked=0 AND COALESCE(p.notify_enabled, 1)=1").fetchall()
+                    "WHERE a.blocked=0 AND COALESCE(p.notify_enabled, 1)=1 "
+                    "AND EXISTS (SELECT 1 FROM auth_sessions s "
+                    "            WHERE s.user_id=a.user_id AND s.revoked=0 "
+                    "              AND s.expires_at > ? "
+                    "              AND s.last_seen + s.idle_timeout > ?)",
+                    (now, now)).fetchall()
         except sqlite3.DatabaseError:
             return []
         return [r[0] for r in rows]
@@ -831,9 +914,10 @@ class SecurityStore:
                     "error_category=NULL, updated_at=? WHERE id=?",
                     (attempts, now, delivery_id))
             else:
-                # CAT_CHAT (chat not found / bot blocked by user) is permanent:
-                # straight to dead letter, no retry budget spent (§7).
-                dead = attempts >= max_attempts or category == CAT_CHAT
+                # CAT_CHAT (chat not found / bot blocked by user) and CAT_AUTH
+                # (recipient logged out / session revoked — ФТЗ §3.2) are
+                # permanent: straight to dead letter, no retry budget spent (§7).
+                dead = attempts >= max_attempts or category in (CAT_CHAT, CAT_AUTH)
                 dstate = OUTBOX_DEAD if dead else OUTBOX_RETRY
                 if category == CAT_RATE_LIMIT and retry_after:
                     delay = float(retry_after)

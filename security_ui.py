@@ -89,12 +89,16 @@ def _back_row(target: str = "root"):
 
 # ---- root ------------------------------------------------------------------
 
-def root(store) -> tuple[str, list]:
+def root(store, uid: int | None = None) -> tuple[str, list]:
     meta = store.password_meta()
     pw_line = ("Пароль: задан" if meta else "Пароль: НЕ НАСТРОЕН")
     if meta:
         pw_line += f" (обновлён {_ts(meta.get('updated_at'))})"
     s = store.get_settings()
+    # §3.3 (ФТЗ) «Всегда оставаться в системе»: состояние всегда видно на
+    # экране и в подписи кнопки (нет скрытого состояния). uid=None — старый
+    # вызов без конкретного пользователя: личный переключатель не показывается.
+    persistent = store.get_auth_policy(uid) if uid is not None else False
     text = (
         "🔐 *Безопасность*\n\n"
         f"{pw_line}\n"
@@ -105,7 +109,15 @@ def root(store) -> tuple[str, list]:
         f"Хранение истории: {s['history_retention_days']} дн.\n\n"
         "Все критические действия проверяются на сервере повторно."
     )
-    kb = [
+    kb = []
+    if uid is not None:
+        kb.append([("🔑 Всегда оставаться в системе: "
+                    + ("ВКЛ 🔓" if persistent else "ВЫКЛ 🔒"), CB + "mypersist")])
+        text += ("\n\nВсегда оставаться в системе: "
+                 + ("🔓 ВКЛ — сессия продлевается любой активностью, "
+                    "принудительный выход отключает её" if persistent
+                    else "🔒 ВЫКЛ — стандартный авто-выход по таймауту"))
+    kb += [
         [("🔑 Сменить пароль", CB + "chpw")],
         [("👥 Аккаунты и сессии", CB + "acc"), ("🕓 История попыток", CB + "hist_all_0")],
         [("⚙️ Настройки защиты", CB + "set"), ("📨 Уведомления", CB + "ntf")],
@@ -149,7 +161,8 @@ def account(store, uid: int) -> tuple[str, list]:
         f"Уведомления: {'вкл' if a.get('notify_enabled') else 'выкл'}\n"
         f"Входов: {a.get('logins', 0)}\n"
         f"Последняя активность: {_ts(a.get('last_seen'))}\n"
-        f"Активных сессий: {len(sessions)}"
+        f"Активных сессий: {len(sessions)}\n"
+        f"Всегда оставаться в системе: {'🔓 вкл' if store.get_auth_policy(uid) else '🔒 выкл'}"
     )
     blk = "✅ Разблокировать" if a.get("blocked") else "🚫 Заблокировать"
     ntf = "🔕 Выкл. уведомления" if a.get("notify_enabled") else "🔔 Вкл. уведомления"

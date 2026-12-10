@@ -258,15 +258,108 @@ class TestAccounts:
         assert rows and secret not in str(rows)
 
     def test_notify_recipients(self, store):
-        store.log_attempt(9, True, "ok", now=NOW)
-        store.log_attempt(10, True, "ok", now=NOW)
-        store.set_account_blocked(10, True, actor_id=1)
-        recipients = store.notify_recipients()
+        # ФТЗ §3.2: получатель = действующая авторизация, а не история входов.
+        store.log_attempt(9, True, "ok", now=NOW)   # только история — без сессии
+        assert 9 not in store.notify_recipients(NOW)
+        store.create_session(9, NOW)                # живая авторизация
+        store.create_session(10, NOW)
+        store.set_account_blocked(10, True, actor_id=1)  # блокировка отзывает сессию
+        recipients = store.notify_recipients(NOW)
         assert 9 in recipients and 10 not in recipients
         store.set_notify_enabled(9, False, actor_id=9)
-        assert 9 not in store.notify_recipients()
+        assert 9 not in store.notify_recipients(NOW)
         store.set_notify_enabled(9, True, actor_id=9)
-        assert 9 in store.notify_recipients()
+        assert 9 in store.notify_recipients(NOW)
+        # Выход из системы (отзыв всех сессий) исключает; повторный вход
+        # восстанавливает уведомления согласно настройкам (§3.2).
+        store.revoke_all_sessions(9, actor_id=9)
+        assert 9 not in store.notify_recipients(NOW)
+        store.create_session(9, NOW)
+        assert 9 in store.notify_recipients(NOW)
+
+    def test_notify_recipients_expiry_excludes(self, store):
+        # Жёсткое истечение и истечение по простою тоже исключают (§3.2):
+        # требуется повторный вход.
+        store.create_session(11, NOW)
+        store.create_session(12, NOW)
+        with store._txn() as conn:
+            conn.execute("UPDATE auth_sessions SET expires_at=? WHERE user_id=11",
+                         (NOW - 1.0,))
+            conn.execute(
+                "UPDATE auth_sessions SET last_seen=? WHERE user_id=12",
+                (NOW - store.get_settings()["session_idle_timeout"] - 60.0,))
+        assert store.notify_recipients(NOW) == []
+
+    def test_persistent_policy_lifetime(self, store, tmp_path):
+        # §3.3: политика действует на НОВЫЕ сессии; скользящий срок; переживает
+        # «рестарт» (новый экземпляр на том же файле); отозванные сессии не
+        # оживляются; повторный вход снова получает политический срок.
+        assert store.get_auth_policy(13) is False
+        assert store.set_auth_policy(13, True, actor_id=13) is True
+        assert store.get_auth_policy(13) is True
+        sid = store.create_session(13, NOW)
+        with store._txn() as conn:
+            row = conn.execute(
+                "SELECT expires_at, idle_timeout FROM auth_sessions WHERE id=?",
+                (sid,)).fetchone()
+        assert row[0] == NOW + ss.PERSISTENT_SESSION_MAX_AGE
+        assert row[1] == ss.PERSISTENT_SESSION_MAX_AGE
+        # Активность продлевает сессию (скользящее окно).
+        later = NOW + 10 * 86400
+        sess = store.get_active_session(13, later)
+        assert sess is not None
+        assert sess["expires_at"] == later + ss.PERSISTENT_SESSION_MAX_AGE
+        # 30 дней полного простоя — принудительный повторный ввод пароля.
+        assert store.get_active_session(
+            13, later + ss.PERSISTENT_SESSION_MAX_AGE + 60.0) is None
+        # Политика переживает «рестарт»: новый экземпляр на том же файле.
+        store2 = ss.SecurityStore(str(tmp_path / "security.db"),
+                                  jitter=lambda n: 0.0)
+        try:
+            assert store2.get_auth_policy(13) is True
+            # Отозванная сессия политикой НЕ оживляется; повторный вход — да.
+            store2.set_auth_policy(14, True, actor_id=14)
+            store2.create_session(14, NOW)
+            store2.revoke_all_sessions(14, actor_id=14)
+            assert store2.user_is_authenticated(14, NOW + 1.0) is False
+            assert 14 not in store2.notify_recipients(NOW + 1.0)
+            store2.create_session(14, NOW + 2.0)  # повторный вход → живая сессия
+            assert store2.user_is_authenticated(14, NOW + 3.0) is True
+            assert 14 in store2.notify_recipients(NOW + 3.0)
+        finally:
+            store2.close()
+
+    def test_persistent_policy_not_reviving_expired(self, store):
+        # Жёсткое истечение уже созданной сессии остаётся финальным, даже если
+        # политика включена позже; новые сессии получают скользящий срок.
+        store.create_session(15, NOW)  # стандартная сессия (политика выкл)
+        store.set_auth_policy(15, True, actor_id=15)
+        assert store.get_active_session(
+            15, NOW + store.get_settings()["session_max_age"] + 60.0) is None
+        sid = store.create_session(15, NOW + 1000.0)
+        with store._txn() as conn:
+            row = conn.execute(
+                "SELECT expires_at FROM auth_sessions WHERE id=?", (sid,)).fetchone()
+        assert row[0] == NOW + 1000.0 + ss.PERSISTENT_SESSION_MAX_AGE
+
+    def test_password_change_revokes_persistent_session(self, store):
+        # §3.3 безопасность: смена пароля отзывает ВСЕ сессии, включая
+        # постоянные (revoke-all сохраняется).
+        store.set_password("alpha-bravo-charlie-delta", actor_id=1)
+        store.set_auth_policy(16, True, actor_id=16)
+        store.create_session(16, NOW)
+        store.set_password("echo-foxtrot-golf-india-hotel", actor_id=1)
+        assert store.user_is_authenticated(16, NOW + 1.0) is False
+
+    def test_policy_change_audited(self, store):
+        # §3.3 аудит: включение/выключение политики фиксируется в журнале.
+        store.set_auth_policy(17, True, actor_id=17)
+        with store._txn() as conn:
+            rows = conn.execute(
+                "SELECT action, result, detail FROM security_audit_log "
+                "WHERE user_id=17").fetchall()
+        assert any(r[0] == "auth_policy" and r[1] == "ok"
+                   and "persistent=1" in (r[2] or "") for r in rows)
 
 
 # ---------------------------------------------------------------- outbox

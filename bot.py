@@ -311,8 +311,9 @@ async def outbox_dispatch_once(context, limit=5):
     record each result. Crash-safe: events stuck in SENDING are re-claimed
     after SENDING_STALE_SECONDS. Returns (sent, failed) for this pass.
 
-    Recipients are re-checked at delivery time: an account blocked or muted
-    since enqueue is skipped permanently (dead-letter, no retry storm).
+    Recipients are re-checked at delivery time: an account blocked, muted, or
+    logged out since enqueue is skipped permanently (dead-letter CAT_AUTH, no
+    retry storm).
     Exceptions are logged by class name only — never IDs or payloads.
     """
     sent = failed = 0
@@ -345,7 +346,12 @@ async def outbox_dispatch_once(context, limit=5):
             uid = d["user_id"]
             ok, err, cat, retry_after = False, "", security_store.CAT_UNKNOWN, None
             if uid not in active:
-                err, cat = "recipient not authorized", security_store.CAT_CHAT
+                # Получатель более не авторизован (выход/отзыв сессий/блок/
+                # mute) — permanent dead letter с отдельной категорией
+                # (ФТЗ §3.2/§3.4): история события сохраняется, повторная
+                # доставка не использует недействительную сессию, шторма
+                # повторов не возникает.
+                err, cat = "recipient not authorized", security_store.CAT_AUTH
             else:
                 try:
                     kwargs = {"chat_id": uid, "text": text, "parse_mode": "Markdown"}
@@ -429,7 +435,18 @@ SERVICES = ["docker", "cloudflared", "xray", "noip2", "fail2ban", "tor@default",
 # -- TG-VIDEO section --
 TGV_SERVICE = "tg-video.service"
 TGV_HEALTH_URL = "http://127.0.0.1:8080/healthz"
-TGV_PUBLIC_URL = "https://tg-video-proxy.andrey05812andrey05812.workers.dev/"
+# ФТЗ Этап C (2026-12-10): вход в Mini App переведён на Tailscale Funnel.
+# Worker B (tg-video-proxy…workers.dev) глобально недоступен на участке
+# CF→origin: HTTP 525 «SSL handshake failed» спустя ~60 с через два
+# заведомо исправных CF-edge, check-host.net 6/6 таймаутов. Origin
+# (Funnel → FastAPI 127.0.0.1:8080) здоров и отдаёт то же приложение
+# (побайтовая сверка: / = 79375B, /static/ui-posts.js = 48597B,
+# /api/state = 401 «missing init data»). Приложение origin-независимо:
+# Telegram initData проверяется на каждый API-вызов, Worker B (src/index.js)
+# — чистый прокси без инъекции заголовков. Worker B остаётся развёрнут;
+# откат — вернуть константу на workers.dev-URL после прохождения
+# contract-check.sh в репозитории tg-video.
+TGV_PUBLIC_URL = "https://mysw.taildbba3c.ts.net/"
 TGV_DB = "/home/adelf/projects/tg-video/data/data.db"
 TGV_DATA_DIR = "/home/adelf/projects/tg-video/data"
 TGV_MT_PROXY = "127.0.0.1:1443"
@@ -3520,7 +3537,7 @@ async def security_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ Доступ запрещен.")
         return
-    text, rows = security_ui.root(get_security_store())
+    text, rows = security_ui.root(get_security_store(), update.effective_user.id)
     await update.message.reply_text(**_sec_text(text, _sec_kb(rows)))
 
 
@@ -4718,11 +4735,30 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         try:
             if op == "root":
-                text, rows = security_ui.root(store)
+                text, rows = security_ui.root(store, q.from_user.id)
                 await sec_show(text, rows)
+            elif op == "mypersist":
+                # §3.3 (ФТЗ) «Всегда оставаться в системе»: личный
+                # переключатель. Действует только на сессии текущего
+                # пользователя; вход в ветку sec: уже перепроверил права
+                # (user_is_admin выше), политика не выдаёт доступ сама по себе.
+                uid = q.from_user.id
+                cur = store.get_auth_policy(uid)
+                store.set_auth_policy(uid, not cur, actor_id=uid)
+                append_audit(uid, "sec_persist_toggle", "ok",
+                             f"persistent={'on' if not cur else 'off'}")
+                text, rows = security_ui.root(store, uid)
+                await sec_show(
+                    text, rows,
+                    alert=("🔓 Всегда оставаться в системе: ВКЛ.\n"
+                           "Сессия продлевается любой активностью; отключается "
+                           "сменой пароля, блокировкой или отзывом сессий."
+                           if not cur else
+                           "🔒 Всегда оставаться в системе: ВЫКЛ.\n"
+                           "Действует стандартный авто-выход по неактивности."))
             elif op == "chpw":
                 context.user_data["chpw_state"] = "old"
-                text, rows = security_ui.root(store)
+                text, rows = security_ui.root(store, q.from_user.id)
                 await edit(text, rows)
                 await q.message.reply_text(
                     "🔑 Введите текущий пароль.\n"
