@@ -454,6 +454,23 @@ TGV_HEALTH_URL = "http://127.0.0.1:8080/healthz"
 # откат — вернуть константу на workers.dev-URL после прохождения
 # contract-check.sh в репозитории tg-video.
 TGV_PUBLIC_URL = "https://mysw.taildbba3c.ts.net/"
+
+# Plan A (2026-12-12): вторая независимая публичная точка входа в mymp4 —
+# VPS 84.54.56.81 (nginx :8443, IP-сертификат LE -> tailnet 100.116.158.118:443
+# -> Tailscale Funnel -> FastAPI 127.0.0.1:8080). Нужна, когда edge Tailscale
+# Funnel (185.40.234.0/24) недоступен на egress устройства пользователя.
+# Опциональная: читается из env (runtime mybot.env); пустое или не-HTTPS
+# значение => дополнительная кнопка НЕ показывается, основная Funnel-кнопка
+# не затрагивается. Подробности: gmktec-infra (Plan A, 12.12.2026).
+def _is_https_url(u):
+    return (isinstance(u, str) and u.startswith("https://")
+            and len(u) > len("https://") and not any(c.isspace() for c in u))
+
+
+def tgv_ru_url():
+    """Валидированный RU-fallback URL; пустая строка, если не задан/невалиден."""
+    u = os.getenv("TGV_RU_PUBLIC_URL", "").strip()
+    return u if _is_https_url(u) else ""
 TGV_DB = "/home/adelf/projects/tg-video/data/data.db"
 TGV_DATA_DIR = "/home/adelf/projects/tg-video/data"
 TGV_MT_PROXY = "127.0.0.1:1443"
@@ -1709,9 +1726,17 @@ def make_journal_menu_keyboard():
     return keyboard
 
 def tgv_menu_kb():
-    return [
+    kb = [
         [InlineKeyboardButton("📊 Статус", callback_data="tgv_status")],
         [InlineKeyboardButton("🚀 Открыть Mini App", web_app=WebAppInfo(url=TGV_PUBLIC_URL))],
+    ]
+    ru_url = tgv_ru_url()
+    if ru_url:
+        # Plan A (12.12.2026): вторая точка входа — отдельный ряд,
+        # чтобы не перегружать мобильный экран. Показывается только при
+        # валидном TGV_RU_PUBLIC_URL (env).
+        kb.append([InlineKeyboardButton("🌐 Открыть (RU)", web_app=WebAppInfo(url=ru_url))])
+    kb.extend([
         [InlineKeyboardButton("📂 Источники", callback_data="tgv_src"),
          InlineKeyboardButton("🗂 Категории", callback_data="tgv_cats")],
         [InlineKeyboardButton("📜 Журнал", callback_data="tgv_log")],
@@ -1722,7 +1747,8 @@ def tgv_menu_kb():
         [InlineKeyboardButton("🔌 MTProxy", callback_data="tgv_mtproxy")],
         [InlineKeyboardButton("🛠 Управление службой", callback_data="tgv_svc")],
         [InlineKeyboardButton("🔄 Обновить", callback_data="tgv_menu")],
-    ]
+    ])
+    return kb
 
 
 def tgv_svc_kb():

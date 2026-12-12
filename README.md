@@ -29,6 +29,20 @@ API is reached through the `tg-bot-api-proxy` Cloudflare Worker
   list. Every command and callback re-checks `user_is_admin`.
 - See `docs/SECURITY.md` for the full model and secret-handling rules.
 
+## TG-VIDEO Mini App entry points
+
+The TG-VIDEO section of the menu opens the mymp4 Mini App from two points:
+
+1. **Main** — `TGV_PUBLIC_URL` (hardcoded in `bot.py`):
+   `https://mysw.taildbba3c.ts.net/` (Tailscale Funnel → FastAPI
+   `127.0.0.1:8080`). Always present.
+2. **RU fallback (Plan A, 12.12.2026)** — `TGV_RU_PUBLIC_URL` (runtime
+   `mybot.env`, optional): `https://84.54.56.81:8443/` — Cloud.ru VPS nginx
+   (IP certificate, `proxy_ssl_verify on`) → tailnet → the same Funnel →
+   the same application. The button `🌐 Открыть (RU)` is rendered only when
+   the variable is set to a valid HTTPS URL; empty/invalid value hides it
+   without affecting the main button. Details: gmktec-infra, Plan A section.
+
 ## Tests
 
 The test suite never touches production config, Docker, SSH or Telegram. It

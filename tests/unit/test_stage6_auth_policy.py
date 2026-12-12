@@ -309,3 +309,12 @@ def test_miniapp_entry_is_https_funnel():
     assert url.startswith("https://")
     assert "workers.dev" not in url
     assert url.rstrip("/").endswith("ts.net")
+
+
+def test_miniapp_fallback_url_validation():
+    """Plan A (12.12.2026): fallback-URL валидируется как HTTPS;
+    пустое/невалидное значение -> пустая строка (кнопка скрыта)."""
+    assert bot._is_https_url("https://84.54.56.81:8443/") is True
+    assert bot._is_https_url("http://84.54.56.81:8443/") is False
+    assert bot._is_https_url("https://") is False
+    assert bot._is_https_url("not a url") is False
