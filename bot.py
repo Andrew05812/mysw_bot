@@ -185,7 +185,12 @@ _RATE_LIMITED_LOG_TS = {}
 def _rate_limited_log(key, message, interval=60.0):
     """Печатает сообщение не чаще одного раза в `interval` на ключ (антифлуд)."""
     now = time.monotonic()
-    if now - _RATE_LIMITED_LOG_TS.get(key, 0.0) < interval:
+    # Дефолт 0.0 некорректен: на свеже загруженной машине time.monotonic()
+    # (CLOCK_MONOTONIC = uptime) может быть меньше interval, и ПЕРВЫЙ лог
+    # ошибочно считался «уже троттленым» (красный CI: пустой stdout).
+    # Отсутствие записи в словаре означает «печатать всегда».
+    last = _RATE_LIMITED_LOG_TS.get(key)
+    if last is not None and now - last < interval:
         return
     _RATE_LIMITED_LOG_TS[key] = now
     print(message, flush=True)

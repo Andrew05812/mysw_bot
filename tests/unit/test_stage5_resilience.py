@@ -282,6 +282,30 @@ def test_rate_limited_log_throttles_per_key(capsys):
     bot._RATE_LIMITED_LOG_TS.clear()
 
 
+def test_rate_limited_log_first_call_prints_on_fresh_boot(monkeypatch, capsys):
+    """Регрессия к красному CI (после 60f1ee9): на свеже загруженной машине
+    time.monotonic() мал (CLOCK_MONOTONIC = uptime). Со старым дефолтом
+    get(key, 0.0) при monotonic() < interval ПЕРВЫЙ вызов лога ошибочно
+    считался «уже троттленым» и в stdout ничего не попадало. Первый вызов
+    для ключа обязан печататься всегда; последующие в интервале — троттлятся."""
+    bot._RATE_LIMITED_LOG_TS.clear()
+    fake_now = [12.0]  # машина загружена 12 секунд назад
+    monkeypatch.setattr(bot.time, "monotonic", lambda: fake_now[0])
+    try:
+        bot._rate_limited_log("fresh_boot", "first-printed", interval=300.0)
+        assert "first-printed" in capsys.readouterr().out
+        # В пределах интервала антифлуд по-прежнему работает.
+        fake_now[0] = 40.0
+        bot._rate_limited_log("fresh_boot", "second-suppressed", interval=300.0)
+        assert "second-suppressed" not in capsys.readouterr().out
+        # После истечения интервала сообщение снова печатается.
+        fake_now[0] = 400.0
+        bot._rate_limited_log("fresh_boot", "after-interval", interval=300.0)
+        assert "after-interval" in capsys.readouterr().out
+    finally:
+        bot._RATE_LIMITED_LOG_TS.clear()
+
+
 # ---- global_error_handler ------------------------------------------------------
 
 def test_global_error_handler_classifies_and_throttles(capsys):
