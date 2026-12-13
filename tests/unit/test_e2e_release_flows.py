@@ -307,7 +307,9 @@ class TestIntervalUnchanged:
                                 "..", "..", "bot.py")
         with open(bot_path, encoding="utf-8") as fh:
             src = fh.read()
-        assert "metrics_collect_job, interval=300" in src
+        # metrics interval configurable via ops.base_interval_sec (Stage E/A9,
+        # default 300); netc alerts stay at the fixed 300s literal.
+        assert "interval=_base_interval, first=60" in src
         assert "netc_alerts_job, interval=300" in src
 
 
@@ -343,6 +345,7 @@ class TestNoSecretsRendered:
         # settings screen shows only the ten known guard parameters
         assert "password" not in text.lower()
         assert "token" not in text.lower()
-        assert set(store.get_settings()) == set(security_store.SETTING_BOUNDS)
+        # unified registry: the ten guard keys plus the ops. namespace (A9)
+        assert set(store.get_settings()) == set(security_store.ALL_SETTING_BOUNDS)
         # unknown keys can never be stored through the settings API
         assert store.set_setting("admin_password", "x") is False
