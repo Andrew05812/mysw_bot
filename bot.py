@@ -4882,6 +4882,28 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     append_audit(q.from_user.id, "sec_setting", "ok", f"{key}={sign}")
                 text, rows = security_ui.settings(store)
                 await sec_show(text, rows, alert=msg)
+            elif op == "ops":
+                # Stage E / A9: ops. Settings Center (admin gate выше).
+                text, rows = security_ui.ops_settings(store)
+                await sec_show(text, rows)
+            elif op.startswith("opsadj_"):
+                rest = op[7:].rsplit("_", 1)
+                if len(rest) != 2 or rest[1] not in ("-", "+"):
+                    await q.answer("Некорректное действие.", show_alert=True)
+                    return
+                key, sign = rest
+                ok, msg = security_ui.adjust_ops_setting(store, key, sign, q.from_user.id)
+                append_audit(q.from_user.id, "ops_setting",
+                             "ok" if ok else "fail", f"{key}{sign}")
+                text, rows = security_ui.ops_settings(store)
+                await sec_show(text, rows, alert=msg)
+            elif op.startswith("opsreset_"):
+                key = op[9:]
+                ok, msg = security_ui.reset_ops_setting(store, key, q.from_user.id)
+                append_audit(q.from_user.id, "ops_setting_reset",
+                             "ok" if ok else "fail", key)
+                text, rows = security_ui.ops_settings(store)
+                await sec_show(text, rows, alert=msg)
             elif op == "ntf":
                 text, rows = security_ui.outbox(store)
                 await sec_show(text, rows)
@@ -6615,7 +6637,11 @@ async def metrics_collect_job(context):
         _metrics_prune_counter["n"] = 0
         await asyncio.to_thread(store.prune)
         try:
-            await asyncio.to_thread(get_infra_store().prune)
+            # Stage E / A9: retention days from ops. Settings Center
+            # (default 7 = прежнее поведение; применяется при ближайшей очистке).
+            _days = int(get_security_store().get_settings().get(
+                "ops.infra_retention_days", 7))
+            await asyncio.to_thread(get_infra_store().prune, None, _days * 86400)
         except Exception:
             pass
 
@@ -7087,7 +7113,14 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
     app.job_queue.run_repeating(monitor, interval=120, first=30)
-    app.job_queue.run_repeating(metrics_collect_job, interval=300, first=60)
+    # Stage E / A9: базовый цикл мониторинга из ops. Settings Center
+    # (защита min 120 c через bounds); применяется при старте. netc: 300 c.
+    try:
+        _base_interval = int(get_security_store().get_settings().get(
+            "ops.base_interval_sec", 300))
+    except Exception:
+        _base_interval = 300
+    app.job_queue.run_repeating(metrics_collect_job, interval=_base_interval, first=60)
     app.job_queue.run_repeating(netc_alerts_job, interval=300, first=150)
     app.job_queue.run_repeating(outbox_dispatch_job, interval=30, first=20)
     # Этап 5.3: забор событий мониторинга VPS (PULL, idempotent по id события).

@@ -35,6 +35,12 @@ SETTINGS_VIEW = {
     "outbox_max_attempts": ("Попыток доставки", 1, ""),
 }
 
+# Operational settings (3.9.0 Stage E / A9) on the `sec:ops` screen.
+OPS_SETTINGS_VIEW = {
+    "ops.base_interval_sec": ("Базовый интервал мониторинга", 60, "c"),
+    "ops.infra_retention_days": ("Хранение метрик", 1, "d"),
+}
+
 HIST_FILTERS = (("all", "Все"), ("ok", "Успешные"), ("fail", "Ошибки"))
 
 OUTBOX_STATES = ("PENDING", "SENDING", "RETRY", "SENT", "FAILED", "DEAD_LETTER")
@@ -65,7 +71,10 @@ def _dur(seconds) -> str:
 
 
 def _fmt_setting(key: str, value) -> str:
-    label, step, unit = SETTINGS_VIEW[key]
+    view = SETTINGS_VIEW.get(key) or OPS_SETTINGS_VIEW.get(key)
+    if view is None:
+        return str(value)
+    label, step, unit = view
     if unit == "x":
         try:
             shown = f"{float(value):g}"
@@ -230,6 +239,7 @@ def settings(store) -> tuple[str, list]:
         ])
     text = ("⚙️ *Настройки защиты*\n\n" + "\n".join(lines) +
             "\n\nПрименяются сразу, без перезапуска.")
+    kb.append([("Операционные параметры", CB + "ops")])
     kb.append(_back_row())
     return text, kb
 
@@ -254,6 +264,59 @@ def adjust_setting(store, key: str, sign: str, actor_id: int):
     if not store.set_setting(key, new, actor_id=actor_id):
         return False, "Не удалось сохранить."
     return True, _fmt_setting(key, new)
+
+
+def ops_settings(store) -> tuple[str, list]:
+    """ops. Settings Center screen (Stage E / A9). Same store and bounds
+    pattern as the security settings - no second store, no secrets shown."""
+    s = store.get_settings()
+    from security_store import OPS_SETTING_BOUNDS  # +/- limits
+    lines = []
+    kb = []
+    for key, (label, step, unit) in OPS_SETTINGS_VIEW.items():
+        val = s[key]
+        lines.append(f"• {_fmt_setting(key, val)}")
+        kb.append([
+            (_fmt_setting(key, val), "sec:none"),
+            ("-", CB + f"opsadj_{key}_-"),
+            ("+", CB + f"opsadj_{key}_+"),
+            ("R", CB + f"opsreset_{key}"),
+        ])
+    text = ("Операционные параметры\n\n" + "\n".join(lines) +
+            "\n\nВнимание: базовый интервал - критический параметр "
+            "(минимум 120 c), применяется после перезапуска бота. "
+            "Хранение метрик применяется при ближайшей ежечасной очистке.")
+    kb.append(_back_row())
+    return text, kb
+
+
+def adjust_ops_setting(store, key: str, sign: str, actor_id: int):
+    """+/- for ops. keys with bounds; returns (ok, message)."""
+    from security_store import OPS_SETTING_BOUNDS
+    if key not in OPS_SETTING_BOUNDS or key not in OPS_SETTINGS_VIEW:
+        return False, "Неизвестный параметр."
+    if sign not in ("-", "+"):
+        return False, "Неизвестное действие."
+    default, lo, hi = OPS_SETTING_BOUNDS[key]
+    step = OPS_SETTINGS_VIEW[key][1]
+    cur = store.get_settings()[key]
+    new = cur + (step if sign == "+" else -step)
+    new = max(lo, min(hi, new))
+    new = round(new, 2) if isinstance(default, float) else int(new)
+    if not store.set_setting(key, new, actor_id=actor_id):
+        return False, "Не удалось сохранить."
+    return True, f"{OPS_SETTINGS_VIEW[key][0]}: {_fmt_setting(key, new)}"
+
+
+def reset_ops_setting(store, key: str, actor_id: int):
+    """Restore one ops. setting to default without touching the rest."""
+    from security_store import OPS_SETTING_BOUNDS
+    if key not in OPS_SETTING_BOUNDS:
+        return False, "Неизвестный параметр."
+    if store.reset_setting(key, actor_id=actor_id):
+        label = OPS_SETTINGS_VIEW.get(key, (key, 0, ""))[0]
+        return True, f"{label}: сброшено к значению по умолчанию."
+    return False, "Не удалось сбросить."
 
 
 # ---- notifications / outbox ----------------------------------------------------

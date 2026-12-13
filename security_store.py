@@ -51,6 +51,18 @@ SETTING_BOUNDS = {
     "outbox_max_attempts": (8, 1, 50),             # per-delivery retry budget
 }
 
+# Settings Center (3.9.0 Stage E / A9): operational settings under the `ops.`
+# prefix. Same store and bounds pattern as SETTING_BOUNDS - no second store.
+# key -> (default, min, max). ops.base_interval_sec is critical: floor 120s.
+OPS_SETTING_BOUNDS = {
+    "ops.base_interval_sec": (300, 120, 900),      # base monitoring cycle
+    "ops.infra_retention_days": (7, 1, 90),        # metrics retention days
+}
+
+# Unified registry for get/set/reset. Backward compatible: every former
+# SETTING_BOUNDS key keeps its exact behaviour.
+ALL_SETTING_BOUNDS = {**SETTING_BOUNDS, **OPS_SETTING_BOUNDS}
+
 # Hard cap for one progressive block regardless of streak length.
 BLOCK_CAP_SECONDS = 86400
 
@@ -231,6 +243,7 @@ class SecurityStore:
         """jitter: callable -> float in [0, 1); None uses random. Injectable for tests."""
         self.path = path
         self._jitter = jitter
+        self._corrupt_warned = set()
         self._ensure_schema()
 
     def close(self) -> None:
@@ -297,23 +310,24 @@ class SecurityStore:
         except sqlite3.DatabaseError:
             rows = []
         out = {k: v[0] for k, v in
-               ((k, (d, None)) for k, (d, _, _) in SETTING_BOUNDS.items())}
+               ((k, (d, None)) for k, (d, _, _) in ALL_SETTING_BOUNDS.items())}
         for r in rows:
             key = r[0]
-            if key not in SETTING_BOUNDS:
+            if key not in ALL_SETTING_BOUNDS:
                 continue
-            default, lo, hi = SETTING_BOUNDS[key]
+            default, lo, hi = ALL_SETTING_BOUNDS[key]
             try:
                 val = type(default)(float(r[1])) if isinstance(default, float) else int(r[1])
             except (TypeError, ValueError):
                 val = default
+                self._warn_corrupt_setting(key)
             out[key] = max(lo, min(hi, val))
         return out
 
     def set_setting(self, key: str, value, actor_id: int | None = None) -> bool:
-        if key not in SETTING_BOUNDS:
+        if key not in ALL_SETTING_BOUNDS:
             return False
-        default, lo, hi = SETTING_BOUNDS[key]
+        default, lo, hi = ALL_SETTING_BOUNDS[key]
         try:
             val = float(value) if isinstance(default, float) else int(value)
         except (TypeError, ValueError):
@@ -330,6 +344,33 @@ class SecurityStore:
             return True
         except sqlite3.DatabaseError:
             return False
+
+    def reset_setting(self, key: str, actor_id: int | None = None) -> bool:
+        """Restore ONE setting to its default; unrelated settings untouched."""
+        if key not in ALL_SETTING_BOUNDS:
+            return False
+        default, lo, hi = ALL_SETTING_BOUNDS[key]
+        val = max(lo, min(hi, default))
+        try:
+            with self._txn() as conn:
+                conn.execute(
+                    "INSERT INTO security_settings (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (key, str(val), time.time()))
+            self.audit("settings_reset", "ok", user_id=actor_id, detail=key)
+            return True
+        except sqlite3.DatabaseError:
+            return False
+
+    def _warn_corrupt_setting(self, key: str) -> None:
+        """Audit-warn once per process when a stored setting is unusable."""
+        if key in self._corrupt_warned:
+            return
+        self._corrupt_warned.add(key)
+        try:
+            self.audit("settings_corrupt", "warn", detail=key)
+        except Exception:
+            pass
 
     # ---- password credential ----------------------------------------------
     def has_password(self) -> bool:

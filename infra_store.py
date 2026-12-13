@@ -322,20 +322,24 @@ class InfraStore:
         return out
 
     # ---- maintenance -------------------------------------------------------
-    def prune(self, now: Optional[int] = None) -> dict:
+    def prune(self, now: Optional[int] = None,
+              retention_sec: Optional[int] = None) -> dict:
         """Batched deletes for the three new tables; incidents keep 90 days.
 
-        Security audit data lives in security_store and is NOT touched here.
+        retention_sec overrides the 7-day default for infra_samples and
+        container_metrics (ops.infra_retention_days, Settings Center A9).
+        Incidents and security audit data are NOT affected.
         """
         now = now if now is not None else int(time.time())
+        cut = now - (retention_sec if retention_sec else INFRA_RETENTION_SEC)
         deleted = {"infra": 0, "containers": 0, "incidents": 0}
         try:
             with self._txn() as conn:
                 cur = conn.execute("DELETE FROM infra_samples WHERE ts < ?",
-                                   (now - INFRA_RETENTION_SEC,))
+                                   (cut,))
                 deleted["infra"] = max(cur.rowcount, 0)
                 cur = conn.execute("DELETE FROM container_metrics WHERE ts < ?",
-                                   (now - CONTAINER_RETENTION_SEC,))
+                                   (cut,))
                 deleted["containers"] = max(cur.rowcount, 0)
                 cur = conn.execute("DELETE FROM incidents WHERE last_ts < ?",
                                    (now - INCIDENT_RETENTION_SEC,))
