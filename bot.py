@@ -32,6 +32,7 @@ import menu_ui
 import alerts_ui
 import security_ui
 import dns_probe
+import backup_status
 import network_collector
 import network_config
 import network_store
@@ -2529,6 +2530,9 @@ def get_backup_menu_keyboard() -> list:
         [
             InlineKeyboardButton("📦 Инвентарь", callback_data="backup_inventory"),
             InlineKeyboardButton("📊 Каталоги", callback_data="backup_dirs"),
+        ],
+        [
+            InlineKeyboardButton("🖵 Backup-manager", callback_data="backup_manager_status"),
         ],
         [InlineKeyboardButton("🔄 Обновить", callback_data="backup_menu")],
     ]
@@ -5564,6 +5568,23 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         append_audit(q.from_user.id, "backup_inventory",
                      "ok" if status["status"] != "UNKNOWN" else "fail",
                      status["status"])
+        await edit(text, [[InlineKeyboardButton("◀️ Бэкапы", callback_data="backup_menu")]])
+    elif d == "backup_manager_status":
+        # Stage E / E2: read-only статус backup-manager (platform).
+        # Фиксированная команда (пользовательский ввод не конкатенируется),
+        # повторная admin-проверка; экран только читает, мутаций нет.
+        if not user_is_admin(q.from_user.id):
+            append_audit(q.from_user.id, "backup_manager_status", "deny")
+            await q.answer("Нет доступа.", show_alert=True)
+            return
+        await edit("⏳ Запрашиваю статус backup-manager...")
+        out = await asyncio.to_thread(host_run, backup_status.status_command(),
+                                      backup_status.BM_TIMEOUT_SEC)
+        result = backup_status.parse_status_output(out)
+        text = backup_status.render_status(result)
+        append_audit(q.from_user.id, "backup_manager_status",
+                     "ok" if result["state"] in ("OK", "WARNING") else "fail",
+                     result["state"])
         await edit(text, [[InlineKeyboardButton("◀️ Бэкапы", callback_data="backup_menu")]])
     elif d == "backup_dirs":
         # 3.9.0 §6: directory sizes over the FIXED allowlist only - never an
