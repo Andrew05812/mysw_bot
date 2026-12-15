@@ -490,10 +490,20 @@ prev_net_time = datetime.now()
 disk_last_source = "container"
 disk_last_error = ""
 
-try:
-    docker_client = docker.from_env()
-except Exception:
-    docker_client = None
+def init_docker_client():
+    """Создаёт Docker клиент с явной проверкой доступности (ping).
+    Возвращает None, если Docker недоступен — бот продолжает работать."""
+    try:
+        client = docker.from_env()
+        client.ping()
+        return client
+    except Exception:
+        return None
+
+docker_client = init_docker_client()
+
+# Интервал (секунды) между попытками переподключения к Docker.
+DOCKER_RECONNECT_INTERVAL = 30
 
 DATA_DIR = "/app/data"
 BACKUP_CONFIG_FILE = os.path.join(DATA_DIR, "backup_config.json")
@@ -6400,6 +6410,33 @@ def start_docker_event_monitor():
         print(f"Docker initial state error: {exc}", flush=True)
 
 
+def docker_reconnect_loop():
+    """Фоновое переподключение Docker-клиента, если он недоступен при старте."""
+    global docker_client
+    while docker_client is None:
+        try:
+            client = docker.from_env()
+            client.ping()
+        except Exception as exc:
+            print(f"Docker reconnect failed: {exc}", flush=True)
+            time.sleep(DOCKER_RECONNECT_INTERVAL)
+            continue
+        docker_client = client
+        print("Docker client recovered.", flush=True)
+        start_docker_event_monitor()
+
+
+def start_docker_reconnect_monitor():
+    """Запускает поток переподключения только при отсутствии Docker-клиента."""
+    if docker_client is not None:
+        return
+    threading.Thread(
+        target=docker_reconnect_loop,
+        name="mybot-docker-reconnect",
+        daemon=True,
+    ).start()
+
+
 def polling_is_healthy(application) -> bool:
     updater = getattr(application, "updater", None)
     if updater is None or not getattr(updater, "running", False):
@@ -7050,6 +7087,7 @@ async def post_init(application):
         ("help", "Помощь"),
     ])
     start_docker_event_monitor()
+    start_docker_reconnect_monitor()
 
 # ═══════════════════════════════════════════════════════════════
 # ЗАПУСК
